@@ -54,6 +54,7 @@ pub async fn status(State(state): State<AppState>) -> Json<SystemResource> {
         database_version: "3",
         authentication: "forms",
         migration_version: state.migration_version,
+        versioned_mutations: true,
         url_base: "",
         runtime_version: env!("CARGO_PKG_VERSION"),
         runtime_name: "rust",

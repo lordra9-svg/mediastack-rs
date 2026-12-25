@@ -18,6 +18,7 @@ pub struct ServiceResourceInput {
 impl ServiceResourceInput {
     pub fn into_input(self) -> ServiceInput {
         ServiceInput {
+            id: self.id,
             version: self.version,
             name: self.name,
             kind: self.kind,

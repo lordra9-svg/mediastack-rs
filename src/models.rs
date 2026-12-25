@@ -116,6 +116,7 @@ pub struct SystemResource {
     pub database_version: &'static str,
     pub authentication: &'static str,
     pub migration_version: i32,
+    pub versioned_mutations: bool,
     pub url_base: &'static str,
     pub runtime_version: &'static str,
     pub runtime_name: &'static str,

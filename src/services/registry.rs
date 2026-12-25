@@ -26,6 +26,7 @@ const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowl
 
 #[derive(Debug, Clone, Default)]
 pub struct ServiceInput {
+    pub id: Option<i64>,
     pub version: Option<i64>,
     pub name: Option<String>,
     pub kind: Option<String>,
@@ -133,6 +134,7 @@ impl ServiceRegistry {
             None => existing.api_key.clone(),
         };
         let resolved = ServiceInput {
+            id: None,
             version: None,
             name: input.name.or(Some(existing.name)),
             kind: input.kind.or(Some(existing.kind)),
@@ -209,7 +211,49 @@ impl ServiceRegistry {
         &self,
         input: ServiceInput,
     ) -> Result<ServiceTestResult, ServiceError> {
-        let fields = validate_create(input)?;
+        let existing = match input.id {
+            Some(id) => Some(self.get(id).await?),
+            None => None,
+        };
+        let key_supplied = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+        let resolved = if let Some(existing) = existing {
+            let base_url = match input.base_url {
+                Some(value) => value,
+                None => existing.base_url.clone(),
+            };
+            let destination_changed = match client::normalize_base_url(&base_url) {
+                Ok(value) => value != existing.base_url,
+                Err(_) => false,
+            };
+            if destination_changed && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key again when changing the base URL",
+                )]));
+            }
+            let api_key = match input.api_key {
+                Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+                Some(value) if !value.trim().is_empty() => value,
+                _ => existing.api_key.clone(),
+            };
+            ServiceInput {
+                id: None,
+                version: None,
+                name: input.name.or(Some(existing.name)),
+                kind: input.kind.or(Some(existing.kind)),
+                base_url: Some(base_url),
+                api_key: Some(api_key),
+                enable: input.enable.or(Some(existing.enable)),
+                priority: input.priority.or(Some(existing.priority)),
+            }
+        } else {
+            input
+        };
+        let fields = validate_create(resolved)?;
         let service = ManagedService {
             id: 0,
             version: 0,
@@ -919,6 +963,7 @@ mod tests {
     #[test]
     fn validates_service_inputs() {
         let valid = validate_create(ServiceInput {
+            id: None,
             version: None,
             name: Some(" Radarr ".to_string()),
             kind: Some("Radarr".to_string()),
@@ -936,6 +981,7 @@ mod tests {
         assert_eq!(valid.priority, 5);
 
         let invalid = validate_create(ServiceInput {
+            id: None,
             version: None,
             name: Some(" ".to_string()),
             kind: Some("unknown".to_string()),

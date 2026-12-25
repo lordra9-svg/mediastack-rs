@@ -113,9 +113,8 @@ impl AuthRepository for SqliteAuthRepository {
         Ok(row.map(UserRecord::from))
     }
 
-    async fn delete_session(&self, token_hash: &str) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
-            .bind(token_hash)
+    async fn delete_all_sessions(&self) -> Result<(), RepositoryError> {
+        sqlx::query("DELETE FROM sessions")
             .execute(&self.pool)
             .await
             .map_err(map_sqlx)?;

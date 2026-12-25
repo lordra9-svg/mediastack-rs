@@ -15,6 +15,8 @@ pub const API_KEY_HEADER: &str = "x-api-key";
 pub struct Credentials {
     pub username: String,
     pub password: String,
+    #[serde(default, rename = "authRevision")]
+    pub auth_revision: Option<i64>,
 }
 
 pub async fn status(
@@ -32,7 +34,11 @@ pub async fn setup(
 ) -> Result<Response, ApiError> {
     let (user, token) = state
         .auth
-        .setup(&credentials.username, &credentials.password)
+        .setup(
+            &credentials.username,
+            &credentials.password,
+            credentials.auth_revision,
+        )
         .await?;
 
     let cookie = session_cookie(&token, state.auth.secure_cookies());
@@ -51,7 +57,11 @@ pub async fn login(
 ) -> Result<Response, ApiError> {
     let (user, token) = state
         .auth
-        .login(&credentials.username, &credentials.password)
+        .login(
+            &credentials.username,
+            &credentials.password,
+            credentials.auth_revision,
+        )
         .await?;
 
     let cookie = session_cookie(&token, state.auth.secure_cookies());
@@ -67,9 +77,7 @@ pub async fn logout(
         state.auth.logout(&token).await?;
     }
 
-    let cookie = clear_cookie(state.auth.secure_cookies());
-
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn me(user: axum::Extension<AuthUser>) -> Json<AuthUser> {
@@ -132,16 +140,6 @@ fn session_cookie(token: &str, secure: bool) -> String {
         crate::services::auth::SESSION_COOKIE,
         token,
         60 * 60 * 24 * 7,
-        secure
-    )
-}
-
-fn clear_cookie(secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-
-    format!(
-        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
-        crate::services::auth::SESSION_COOKIE,
         secure
     )
 }

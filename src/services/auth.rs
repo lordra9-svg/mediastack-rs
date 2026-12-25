@@ -16,6 +16,7 @@ use crate::repositories::auth::{AuthRepository, NewUser, UserRecord};
 const SESSION_DAYS: i64 = 7;
 pub const SESSION_COOKIE: &str = "mediastack_session";
 const API_KEY_SETTING: &str = "auth.api_key";
+const AUTH_REVISION_SETTING: &str = "auth.revision";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,13 +31,14 @@ pub struct AuthUser {
 pub struct AuthStatus {
     pub setup_required: bool,
     pub authenticated: bool,
+    pub auth_revision: i64,
 }
 
 pub struct AuthService {
     repository: Arc<dyn AuthRepository>,
     api_key: OnceCell<String>,
     secure_cookies: bool,
-    setup_lock: tokio::sync::Mutex<()>,
+    auth_lock: tokio::sync::Mutex<()>,
 }
 
 impl AuthService {
@@ -55,7 +57,7 @@ impl AuthService {
             repository,
             api_key,
             secure_cookies,
-            setup_lock: tokio::sync::Mutex::new(()),
+            auth_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -69,10 +71,12 @@ impl AuthService {
             Some(token) => self.authenticate(token).await?.is_some(),
             None => false,
         };
+        let auth_revision = self.auth_revision().await?;
 
         Ok(AuthStatus {
             setup_required,
             authenticated,
+            auth_revision,
         })
     }
 
@@ -80,8 +84,9 @@ impl AuthService {
         &self,
         username: &str,
         password: &str,
+        expected_revision: Option<i64>,
     ) -> Result<(AuthUser, String), ServiceError> {
-        let _guard = self.setup_lock.lock().await;
+        let _guard = self.auth_lock.lock().await;
 
         if self.repository.count_users().await? > 0 {
             return Err(ServiceError::Conflict(
@@ -89,6 +94,7 @@ impl AuthService {
             ));
         }
 
+        self.check_revision(expected_revision).await?;
         let username = validate_username(username)?;
         validate_password(password)?;
 
@@ -102,6 +108,7 @@ impl AuthService {
         &self,
         username: &str,
         password: &str,
+        expected_revision: Option<i64>,
     ) -> Result<(AuthUser, String), ServiceError> {
         let user = self
             .repository
@@ -117,6 +124,8 @@ impl AuthService {
             ));
         }
 
+        let _guard = self.auth_lock.lock().await;
+        self.check_revision(expected_revision).await?;
         let auth_user = AuthUser::from(user.clone());
         let token = self.create_session(user.id).await?;
 
@@ -138,10 +147,45 @@ impl AuthService {
     }
 
     pub async fn logout(&self, token: &str) -> Result<(), ServiceError> {
-        if !token.is_empty() {
-            self.repository.delete_session(&hash_token(token)).await?;
+        if token.is_empty() {
+            return Ok(());
         }
 
+        let _guard = self.auth_lock.lock().await;
+        if self.authenticate(token).await?.is_none() {
+            return Ok(());
+        }
+        self.repository.delete_all_sessions().await?;
+        let next_revision = self
+            .auth_revision()
+            .await?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("auth revision overflowed"))?;
+        self.repository
+            .set_setting(AUTH_REVISION_SETTING, &next_revision.to_string())
+            .await?;
+
+        Ok(())
+    }
+
+    async fn auth_revision(&self) -> Result<i64, ServiceError> {
+        let value = self.repository.get_setting(AUTH_REVISION_SETTING).await?;
+        match value {
+            Some(value) => value
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("stored auth revision is invalid").into()),
+            None => Ok(0),
+        }
+    }
+
+    async fn check_revision(&self, expected: Option<i64>) -> Result<(), ServiceError> {
+        if let Some(expected) = expected
+            && expected != self.auth_revision().await?
+        {
+            return Err(ServiceError::Conflict(
+                "sign-in state changed; reload and sign in again".to_string(),
+            ));
+        }
         Ok(())
     }
 

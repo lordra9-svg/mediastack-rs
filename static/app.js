@@ -5,6 +5,7 @@
   const state = {
     authenticated: false,
     setupRequired: false,
+    authRevision: 0,
     view: 'dashboard',
     library: { kind: '', query: '' },
     search: { query: '', limit: '50' },
@@ -48,6 +49,7 @@
         authGeneration += 1;
         state.authenticated = false;
         state.setupRequired = false;
+        try { await refreshAuthStatus(); } catch { /* keep the last known auth revision */ }
         renderAuth();
       }
       let message = 'Request failed';
@@ -64,6 +66,20 @@
       throw new Error(response.status + ': ' + message);
     }
     return data;
+  }
+
+  async function refreshAuthStatus() {
+    const status = await request('/api/v1/auth/status');
+    state.setupRequired = Boolean(status.setupRequired);
+    state.authRevision = Number(status.authRevision || 0);
+    return status;
+  }
+
+  async function requireVersionedMutations() {
+    const status = await request('/api/v1/system/status');
+    if (status.versionedMutations !== true) {
+      throw new Error('Server no longer supports optimistic version checks (it may have been rolled back). Reload the panel before making changes.');
+    }
   }
 
   function safeHttpUrl(value) {
@@ -125,6 +141,7 @@
       const status = await request('/api/v1/auth/status');
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
+      state.authRevision = Number(status.authRevision || 0);
       authGeneration += 1;
       if (!state.authenticated) renderAuth();
       else renderShell();
@@ -151,17 +168,25 @@
         authPending = true;
         submitButton.disabled = true;
         message.replaceChildren();
+        const generation = authGeneration;
         try {
           await request(isSetup ? '/api/v1/auth/setup' : '/api/v1/auth/login', 'POST', {
             username: username.value,
             password: password.value,
+            authRevision: state.authRevision,
           });
+          if (generation !== authGeneration) return;
           authGeneration += 1;
           state.authenticated = true;
           state.setupRequired = false;
           renderShell();
         } catch (error) {
-          message.replaceChildren(renderError(error.message));
+          if (generation === authGeneration) {
+            if (error.message.startsWith('409:')) {
+              try { await refreshAuthStatus(); } catch { /* keep the last known auth revision */ }
+            }
+            message.replaceChildren(renderError(error.message));
+          }
         } finally {
           authPending = false;
           submitButton.disabled = false;
@@ -207,6 +232,7 @@
         try {
           await request('/api/v1/auth/logout', 'POST', {});
           authGeneration += 1;
+          try { await refreshAuthStatus(); } catch { /* login will refresh the revision on conflict */ }
           state.authenticated = false;
           state.setupRequired = false;
           renderAuth();
@@ -433,6 +459,12 @@
       return data;
     };
 
+    const testPayload = () => {
+      const data = payload();
+      if (editingId !== null) data.id = editingId;
+      return data;
+    };
+
     const resetForm = () => {
       formSession += 1;
       editingId = null;
@@ -492,6 +524,7 @@
                 class: 'ghost small', type: 'button',
                 onclick: async () => {
                   try {
+                    await requireVersionedMutations();
                     await request('/api/v1/service/' + service.id, 'PUT', { enable: !service.enable, version: service.version });
                     await refresh();
                   } catch (error) { message.replaceChildren(renderError(error.message)); }
@@ -502,6 +535,7 @@
                 onclick: async () => {
                   if (!confirm('Delete ' + service.name + '?')) return;
                   try {
+                    await requireVersionedMutations();
                     const suffix = service.version === undefined
                       ? ''
                       : '?version=' + encodeURIComponent(service.version);
@@ -523,8 +557,8 @@
       class: 'ghost', type: 'button',
       onclick: async () => {
         message.replaceChildren();
-        const data = payload();
-        if (!data.apiKey) {
+        const data = testPayload();
+        if (editingId === null && !data.apiKey) {
           message.replaceChildren(renderError('Enter the API key to test the connection.'));
           return;
         }
@@ -533,11 +567,11 @@
         testButton.disabled = true;
         try {
           const result = await request('/api/v1/service/test', 'POST', data);
-          if (formSession !== session || JSON.stringify(payload()) !== submitted) return;
+          if (formSession !== session || JSON.stringify(testPayload()) !== submitted) return;
           message.replaceChildren(h('div', { class: 'success' },
             'Connection successful' + (result.appName ? ': ' + result.appName : '') + (result.version ? ' ' + result.version : '')));
         } catch (error) {
-          if (formSession !== session || JSON.stringify(payload()) !== submitted) return;
+          if (formSession !== session || JSON.stringify(testPayload()) !== submitted) return;
           message.replaceChildren(renderError(error.message));
         } finally {
           testButton.disabled = false;
@@ -558,6 +592,7 @@
         message.replaceChildren();
         submitButton.disabled = true;
         try {
+          await requireVersionedMutations();
           if (editing !== null) {
             await request('/api/v1/service/' + editing, 'PUT', payload());
           } else {

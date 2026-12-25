@@ -11,10 +11,10 @@ unified library browsing, release search, and service management.
 The public API lives under `/api/v1`:
 
 - `GET /health`
-- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
+- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`; `status` returns `authRevision`, `setup`/`login` accept an optional `authRevision` and reject stale attempts with 409, and `logout` revokes all sessions and advances the revision
 - `GET /api/v1/system/status`
 - Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}` (`DELETE` accepts an optional optimistic `version` query parameter)
-- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint
+- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint; when `id` is supplied, a blank or masked `apiKey` tests with the stored key unless `baseUrl` changes
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
@@ -100,7 +100,9 @@ the backup, invalidate sessions before starting the earlier binary if needed,
 for example with `DELETE FROM sessions;`. Before rolling back to a binary that
 predates optimistic version checks, drain open browser panels and revoke their
 sessions: older binaries ignore submitted `version` fields and can accept stale
-form writes over newer changes.
+form writes over newer changes. Panels check `versionedMutations` in
+`/api/v1/system/status` before writes and refuse to mutate a server that does
+not advertise it, but draining remains the safe procedure.
 
 ## Static musl build
 

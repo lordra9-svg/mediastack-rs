@@ -39,7 +39,7 @@ pub trait AuthRepository: Send + Sync {
         token_hash: &str,
         now: &str,
     ) -> Result<Option<UserRecord>, RepositoryError>;
-    async fn delete_session(&self, token_hash: &str) -> Result<(), RepositoryError>;
+    async fn delete_all_sessions(&self) -> Result<(), RepositoryError>;
     async fn delete_expired_sessions(&self, now: &str) -> Result<(), RepositoryError>;
     async fn get_setting(&self, key: &str) -> Result<Option<String>, RepositoryError>;
     async fn set_setting(&self, key: &str, value: &str) -> Result<(), RepositoryError>;
