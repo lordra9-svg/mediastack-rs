@@ -596,6 +596,25 @@ async fn status_aggregates_healthy_and_unhealthy_services() {
     assert_eq!(test_stored_key.status(), StatusCode::OK);
     assert_eq!(response_json(test_stored_key).await["appName"], "Radarr");
 
+    let test_stored_key_kind = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{good_id},"version":1,"name":"Radarr","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_stored_key_kind.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(test_stored_key_kind).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key to test a different service kind"
+    }));
+
     let test_stale_version = app
         .clone()
         .oneshot(
@@ -1213,7 +1232,7 @@ async fn auth_setup_login_and_protected_routes() {
         .clone()
         .oneshot(
             Request::post("/api/v1/auth/logout")
-                .header(header::COOKIE, "mediastack_session=not-a-real-session")
+                .header(header::COOKIE, "mediastack_session_r0=not-a-real-session")
                 .body(Body::empty())
                 .unwrap(),
         )

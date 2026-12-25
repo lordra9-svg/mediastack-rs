@@ -257,6 +257,18 @@ impl ServiceRegistry {
                     "Enter the API key again when changing the base URL",
                 )]));
             }
+            let kind_changed = input.kind.as_deref().is_some_and(|raw| {
+                SERVICE_KINDS
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(raw.trim()))
+                    .is_some_and(|kind| *kind != existing.kind.as_str())
+            });
+            if kind_changed && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key to test a different service kind",
+                )]));
+            }
             let api_key = match input.api_key {
                 Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
                 Some(value) if !value.trim().is_empty() => value,

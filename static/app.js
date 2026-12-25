@@ -10,6 +10,7 @@
     library: { kind: '', query: '' },
     search: { query: '', limit: '50' },
   };
+  let dashboardGeneration = 0;
   let libraryGeneration = 0;
   let searchGeneration = 0;
   let authGeneration = 0;
@@ -50,8 +51,17 @@
         authGeneration = nextGeneration;
         state.authenticated = false;
         state.setupRequired = false;
-        try { await refreshAuthStatus(nextGeneration); } catch { /* keep the last known auth revision */ }
-        if (nextGeneration === authGeneration) renderAuth();
+        let status = null;
+        try { status = await refreshAuthStatus(nextGeneration); } catch { /* keep the last known auth revision */ }
+        if (nextGeneration === authGeneration) {
+          if (status && status.authenticated) {
+            state.authenticated = true;
+            renderShell();
+          } else {
+            state.authenticated = false;
+            renderAuth();
+          }
+        }
       }
       let message = 'Request failed';
       if (Array.isArray(data)) {
@@ -152,13 +162,14 @@
     }
   }
 
-  function renderAuth() {
+  function renderAuth(initialError = null) {
     if (isInsecureRemote()) {
       renderInsecureTransport();
       return;
     }
     const isSetup = state.setupRequired;
     const message = h('div');
+    if (initialError) message.replaceChildren(renderError(initialError));
     const username = h('input', { id: 'auth-username', autocomplete: 'username', required: true });
     const password = h('input', { id: 'auth-password', type: 'password', autocomplete: isSetup ? 'new-password' : 'current-password', required: true });
     const submitButton = h('button', { class: 'primary', type: 'submit' }, isSetup ? 'Create admin account' : 'Sign in');
@@ -184,10 +195,15 @@
           renderShell();
         } catch (error) {
           if (generation === authGeneration) {
+            let modeChanged = false;
             if (error.message.startsWith('409:')) {
               try { await refreshAuthStatus(generation); } catch { /* keep the last known auth revision */ }
+              modeChanged = generation === authGeneration && isSetup !== state.setupRequired;
             }
-            if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+            if (generation === authGeneration) {
+              if (modeChanged) renderAuth(error.message);
+              else message.replaceChildren(renderError(error.message));
+            }
           }
         } finally {
           authPending = false;
@@ -229,16 +245,20 @@
     const logoutButton = h('button', {
       class: 'ghost', type: 'button',
       onclick: async () => {
+        const requestGeneration = authGeneration;
         logoutButton.disabled = true;
         shellMessage.replaceChildren();
         try {
           await request('/api/v1/auth/logout', 'POST', {});
         } catch (error) {
-          logoutButton.disabled = false;
-          shellMessage.replaceChildren(renderError(
-            'Sign out failed; your session may still be active. Retry sign out. ' + error.message));
+          if (requestGeneration === authGeneration) {
+            logoutButton.disabled = false;
+            shellMessage.replaceChildren(renderError(
+              'Sign out failed; your session may still be active. Retry sign out. ' + error.message));
+          }
           return;
         }
+        if (requestGeneration !== authGeneration) return;
         authGeneration += 1;
         const generation = authGeneration;
         try { await refreshAuthStatus(generation); } catch { /* login will refresh the revision on conflict */ }
@@ -275,8 +295,10 @@
   }
 
   async function loadDashboard(content) {
+    const generation = ++dashboardGeneration;
     try {
       const entries = await request('/api/v1/status');
+      if (generation !== dashboardGeneration) return;
       const body = entries.length === 0
         ? h('div', { class: 'empty' }, 'No enabled services yet. Add one in Services.')
         : h('div', { class: 'grid' }, entries.map((entry) => {
@@ -303,6 +325,7 @@
         body
       );
     } catch (error) {
+      if (generation !== dashboardGeneration) return;
       content.replaceChildren(sectionHead('Service health'), renderError(error.message));
     }
   }
@@ -452,6 +475,7 @@
     let editingId = null;
     let editingVersion = null;
     let formSession = 0;
+    let refreshGeneration = 0;
 
     const payload = () => {
       const data = {
@@ -504,8 +528,10 @@
     };
 
     const refresh = async () => {
+      const generation = ++refreshGeneration;
       try {
         const services = await request('/api/v1/service');
+        if (generation !== refreshGeneration) return;
         if (services.length === 0) {
           list.replaceChildren(h('div', { class: 'empty' }, 'No services registered.'));
           return;
@@ -554,6 +580,7 @@
           )
         )));
       } catch (error) {
+        if (generation !== refreshGeneration) return;
         list.replaceChildren(renderError(error.message));
       }
     };

@@ -41,7 +41,12 @@ Do not enter credentials in the built-in panel over plain HTTP on an untrusted
 network: setup/login passwords, session cookies, and managed-service API keys
 are sent with the request and can be observed in transit. Put MediaStack behind
 an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
-panel over HTTPS. The panel refuses to load over plain HTTP on a non-loopback
+panel over HTTPS. The reverse proxy must preserve the browser-facing `Host`
+header (including any non-default port, for example with nginx
+`proxy_set_header Host $http_host;`): logout compares `Origin` with `Host` and
+returns 403 if the proxy rewrites `Host` to the backend authority. Verify sign
+out through the proxy after changing its configuration. The panel refuses to
+load over plain HTTP on a non-loopback
 host and makes no API requests there; localhost HTTP remains available for local
 development. A browser may still attach an existing session cookie to the
 initial page request over plain HTTP, so use HTTPS with
