@@ -1,8 +1,10 @@
 mod auth;
+mod requests;
 mod rows;
 mod services;
 
 pub use auth::SqliteAuthRepository;
+pub use requests::SqliteRequestRepository;
 pub use services::SqliteServiceRepository;
 
 use crate::repositories::RepositoryError;

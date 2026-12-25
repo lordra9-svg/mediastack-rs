@@ -249,7 +249,7 @@ async fn system_status_matches_mediastack_resource() {
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
     assert_eq!(body["runtimeName"], "rust");
-    assert_eq!(body["migrationVersion"], 2);
+    assert_eq!(body["migrationVersion"], 3);
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
 }
 

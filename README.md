@@ -14,6 +14,7 @@ The public API lives under `/api/v1`:
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
+- Request/watchlist queue: `GET/POST /api/v1/request`, `GET/PUT/DELETE /api/v1/request/{id}` stores wanted/requested/available media items linked to a managed service and optional remote library id
 
 Supported managed service kinds and native status endpoints:
 
@@ -110,4 +111,5 @@ HTTP (Axum)  ->  services  ->  repository traits  ->  SQLite implementation
 - Outbound status/search calls share a four-slot concurrency pool; library calls use an isolated two-slot pool so library reads cannot starve status or search, plus a process-wide two-request library admission budget.
 - Search queries enabled `prowlarr` services and wraps results with their service id/name.
 - Partial search results are returned if at least one Prowlarr succeeds; 502 is returned when all fail.
+- The request/watchlist queue validates kind, title, year, status, optional service-kind matching, and optional remote id; duplicate kind/title/year entries return HTTP 409. Deleting a linked service clears the request link.
 - Library groups normalize common `id`/title/year/monitored/path fields; groups are bounded to 5,000 filtered items and 1 MiB per service, and 20,000 items / 4 MiB total, setting `truncated: true` when items were trimmed. The response envelope is `{ groups, groupsTruncated }`; emitted groups preserve per-service metadata/errors, and `groupsTruncated: true` signals groups omitted because group metadata alone exceeded the remaining response budget. Library requests are admitted under a process-wide two-request budget covering serialization and chunked response delivery (30-second absolute delivery deadline enforced through body consumption, with timeout surfaced as a body error, and the deadline task releases admission and drops unsent body bytes even if body polling stalls); excess concurrent requests receive HTTP 429. Byte budgets include JSON envelope/array/group framing and metadata.

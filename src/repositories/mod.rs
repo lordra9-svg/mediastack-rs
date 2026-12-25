@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::models::ManagedService;
+use crate::models::{ManagedService, MediaRequest};
 
 pub mod auth;
 pub mod sqlite;
@@ -24,6 +24,16 @@ pub struct ServiceFields {
     pub priority: i32,
 }
 
+pub struct RequestFields {
+    pub kind: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub service_id: Option<i64>,
+    pub remote_id: Option<i64>,
+    pub status: String,
+    pub note: Option<String>,
+}
+
 #[async_trait]
 pub trait ServiceRepository: Send + Sync {
     async fn list(&self) -> Result<Vec<ManagedService>, RepositoryError>;
@@ -40,5 +50,24 @@ pub trait ServiceRepository: Send + Sync {
         expected_version: i64,
         updated_at: &str,
     ) -> Result<Option<ManagedService>, RepositoryError>;
+    async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
+}
+
+#[async_trait]
+pub trait RequestRepository: Send + Sync {
+    async fn list(&self) -> Result<Vec<MediaRequest>, RepositoryError>;
+    async fn get(&self, id: i64) -> Result<Option<MediaRequest>, RepositoryError>;
+    async fn create(
+        &self,
+        fields: RequestFields,
+        now: &str,
+    ) -> Result<MediaRequest, RepositoryError>;
+    async fn update(
+        &self,
+        id: i64,
+        fields: RequestFields,
+        expected_version: i64,
+        updated_at: &str,
+    ) -> Result<Option<MediaRequest>, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
 }
