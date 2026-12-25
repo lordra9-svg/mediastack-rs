@@ -71,4 +71,5 @@ pub trait RequestRepository: Send + Sync {
         updated_at: &str,
     ) -> Result<Option<MediaRequest>, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
+    async fn delete_if_version(&self, id: i64, version: i64) -> Result<bool, RepositoryError>;
 }

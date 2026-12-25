@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 
 use crate::AppState;
@@ -96,11 +96,17 @@ pub async fn update(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteQuery {
+    pub version: Option<i64>,
+}
+
 pub async fn delete(
     Path(id): Path<i64>,
+    Query(query): Query<DeleteQuery>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
-    state.requests.delete(id).await?;
+    state.requests.delete(id, query.version).await?;
 
     Ok(StatusCode::OK)
 }

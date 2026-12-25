@@ -99,7 +99,31 @@ impl RequestService {
         }
     }
 
-    pub async fn delete(&self, id: i64) -> Result<(), ServiceError> {
+    pub async fn delete(&self, id: i64, expected_version: Option<i64>) -> Result<(), ServiceError> {
+        if let Some(expected_version) = expected_version {
+            if expected_version <= 0 {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "version",
+                    "Version must be positive",
+                )]));
+            }
+            if self
+                .repository
+                .delete_if_version(id, expected_version)
+                .await?
+            {
+                return Ok(());
+            }
+            if self.repository.get(id).await?.is_some() {
+                return Err(ServiceError::Conflict(
+                    "request was changed by another request; reload and try again".to_string(),
+                ));
+            }
+            return Err(ServiceError::NotFound(format!(
+                "request {id} was not found"
+            )));
+        }
+
         if self.repository.delete(id).await? {
             Ok(())
         } else {

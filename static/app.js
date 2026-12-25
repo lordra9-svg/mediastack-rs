@@ -717,7 +717,10 @@
             if (!confirm('Delete request for ' + item.title + '?')) return;
             message.replaceChildren();
             try {
-              await request('/api/v1/request/' + item.id, 'DELETE');
+              const suffix = item.version === undefined
+                ? ''
+                : '?version=' + encodeURIComponent(item.version);
+              await request('/api/v1/request/' + item.id + suffix, 'DELETE');
               if (editingId === item.id) resetForm();
               await refresh();
             } catch (error) { message.replaceChildren(renderError(error.message)); }

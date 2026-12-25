@@ -222,12 +222,46 @@ async fn requests_create_list_update_and_delete() {
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(response_json(get).await["status"], "available");
 
+    let stale_delete = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/1?version=1"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_delete.status(), StatusCode::CONFLICT);
+
+    let invalid_delete_version = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/1?version=0"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_delete_version.status(), StatusCode::BAD_REQUEST);
+
     let delete = app
         .clone()
         .oneshot(
-            authed(Request::builder().method("DELETE").uri("/api/v1/request/1"))
-                .body(Body::empty())
-                .unwrap(),
+            authed(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/1?version=2"),
+            )
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();

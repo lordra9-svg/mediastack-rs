@@ -19,7 +19,7 @@ The public API lives under `/api/v1`:
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
-- Request/watchlist queue: `GET/POST /api/v1/request`, `GET/PUT/DELETE /api/v1/request/{id}` stores wanted/requested/available media items linked to a managed service and optional remote library id (`PUT` replaces editable fields, preserves status when omitted, and accepts an optional optimistic `version`)
+- Request/watchlist queue: `GET/POST /api/v1/request`, `GET/PUT/DELETE /api/v1/request/{id}` stores wanted/requested/available media items linked to a managed service and optional remote library id (`PUT` replaces editable fields, preserves status when omitted, and accepts an optional optimistic `version`; `DELETE` also accepts an optional optimistic `version` query parameter)
 
 Supported managed service kinds and native status endpoints:
 
