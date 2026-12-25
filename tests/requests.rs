@@ -142,6 +142,7 @@ async fn requests_create_list_update_and_delete() {
             )
             .body(Body::from(
                 json!({
+                    "version": 1,
                     "kind": "radarr",
                     "title": "The Matrix",
                     "year": 1999,
@@ -161,6 +162,53 @@ async fn requests_create_list_update_and_delete() {
     assert_eq!(updated["version"], 2);
     assert_eq!(updated["status"], "available");
     assert!(updated["note"].is_null());
+
+    let stale = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/request/1")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "version": 1,
+                    "kind": "radarr",
+                    "title": "Stale write",
+                    "status": "wanted"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    let invalid_version = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/request/1")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "version": 0,
+                    "kind": "radarr",
+                    "title": "Invalid version"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_version.status(), StatusCode::BAD_REQUEST);
 
     let get = app
         .clone()
@@ -393,7 +441,8 @@ async fn request_update_preserves_omitted_status() {
                     .header(header::CONTENT_TYPE, "application/json"),
             )
             .body(Body::from(
-                json!({"kind": "sonarr", "title": "Severance", "note": "Updated"}).to_string(),
+                json!({"version": 1, "kind": "sonarr", "title": "Severance", "note": "Updated"})
+                    .to_string(),
             ))
             .unwrap(),
         )

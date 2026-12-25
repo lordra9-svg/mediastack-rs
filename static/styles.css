@@ -21,7 +21,7 @@ body {
   color: var(--text);
   font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-button, input, select { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 a { color: var(--accent); }
 
@@ -62,11 +62,12 @@ a { color: var(--accent); }
 .limit-input { width: 100px; }
 .spacer { height: 16px; }
 .field label { color: var(--muted); font-size: 13px; }
-input, select {
+input, select, textarea {
   width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line);
   border-radius: 10px; padding: 10px 12px; outline: none;
 }
-input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(110,168,254,.18); }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(110,168,254,.18); }
+textarea { resize: vertical; min-height: 64px; }
 .primary {
   color: #081226; background: linear-gradient(135deg, var(--accent), #9cc2ff);
   border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700;

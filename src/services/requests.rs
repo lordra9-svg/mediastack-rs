@@ -13,6 +13,7 @@ const MAX_YEAR: i32 = 3000;
 
 #[derive(Debug, Clone, Default)]
 pub struct RequestInput {
+    pub version: Option<i64>,
     pub kind: Option<String>,
     pub title: Option<String>,
     pub year: Option<i32>,
@@ -61,6 +62,19 @@ impl RequestService {
 
     pub async fn update(&self, id: i64, input: RequestInput) -> Result<MediaRequest, ServiceError> {
         let existing = self.get(id).await?;
+        if let Some(expected_version) = input.version {
+            if expected_version <= 0 {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "version",
+                    "Version must be positive",
+                )]));
+            }
+            if expected_version != existing.version {
+                return Err(ServiceError::Conflict(
+                    "request was changed by another request; reload and try again".to_string(),
+                ));
+            }
+        }
         let fields = validate_input(input, Some(existing.status))?;
         self.validate_service_link(&fields).await?;
         match self

@@ -11,6 +11,7 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPayload {
+    pub version: Option<i64>,
     pub kind: String,
     pub title: String,
     pub year: Option<i32>,
@@ -23,6 +24,7 @@ pub struct RequestPayload {
 impl From<RequestPayload> for RequestInput {
     fn from(payload: RequestPayload) -> Self {
         Self {
+            version: payload.version,
             kind: Some(payload.kind),
             title: Some(payload.title),
             year: payload.year,

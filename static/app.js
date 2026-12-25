@@ -19,6 +19,7 @@
   let authAttemptGeneration = 0;
   let authStatusGeneration = 0;
   let authStatusLatest = null;
+  let requestsGeneration = 0;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -348,6 +349,7 @@
     const views = [
       ['dashboard', 'Dashboard'],
       ['library', 'Library'],
+      ['requests', 'Requests'],
       ['search', 'Search'],
       ['services', 'Services'],
     ];
@@ -419,6 +421,7 @@
     content.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     if (state.view === 'dashboard') loadDashboard(content);
     else if (state.view === 'library') loadLibrary(content);
+    else if (state.view === 'requests') loadRequests(content);
     else if (state.view === 'search') loadSearch(content);
     else loadServices(content);
   }
@@ -580,6 +583,223 @@
     );
     content.replaceChildren(sectionHead('Release search'), form, results);
     if (state.search.query) run();
+  }
+
+  function loadRequests(content) {
+    const list = h('div');
+    const message = h('div');
+    const formMessage = h('div');
+    const kind = h('select', { id: 'request-kind' }, [
+      ['radarr', 'Movie (Radarr)'], ['sonarr', 'Series (Sonarr)'],
+      ['lidarr', 'Music (Lidarr)'], ['readarr', 'Book (Readarr)'],
+    ].map(([value, label]) => h('option', { value }, label)));
+    const title = h('input', { id: 'request-title', placeholder: 'Title', required: true, maxlength: '200' });
+    const year = h('input', { id: 'request-year', type: 'number', min: '1800', max: '3000', placeholder: 'Optional' });
+    const service = h('select', { id: 'request-service' });
+    const remoteId = h('input', { id: 'request-remote-id', type: 'number', min: '1', placeholder: 'Optional' });
+    const status = h('select', { id: 'request-status' }, [
+      ['wanted', 'Wanted'], ['requested', 'Requested'], ['available', 'Available'],
+    ].map(([value, label]) => h('option', { value }, label)));
+    const note = h('textarea', { id: 'request-note', rows: '2', maxlength: '500', placeholder: 'Optional note' });
+    const submitButton = h('button', { class: 'primary', type: 'submit' }, 'Add request');
+    const cancelButton = h('button', {
+      class: 'ghost', type: 'button', hidden: true,
+      onclick: () => resetForm(),
+    }, 'Cancel');
+    let services = [];
+    let editingId = null;
+    let editingVersion = null;
+    let formSession = 0;
+
+    const updateServiceOptions = () => {
+      const current = service.value;
+      const matching = services.filter((item) => item.kind === kind.value);
+      service.replaceChildren(
+        h('option', { value: '' }, 'No linked service'),
+        ...matching.map((item) => h('option', { value: String(item.id) }, item.name + ' (' + item.kind + ')'))
+      );
+      service.value = matching.some((item) => String(item.id) === current) ? current : '';
+    };
+    kind.addEventListener('change', updateServiceOptions);
+    updateServiceOptions();
+
+    const payload = () => {
+      const data = {
+        kind: kind.value,
+        title: title.value.trim(),
+        status: status.value,
+      };
+      if (year.value.trim()) data.year = Number(year.value);
+      if (service.value) data.serviceId = Number(service.value);
+      if (remoteId.value.trim()) data.remoteId = Number(remoteId.value);
+      const trimmedNote = note.value.trim();
+      if (trimmedNote) data.note = trimmedNote;
+      if (editingId !== null && editingVersion !== null) data.version = editingVersion;
+      return data;
+    };
+
+    const resetForm = () => {
+      formSession += 1;
+      editingId = null;
+      editingVersion = null;
+      kind.value = 'radarr';
+      title.value = '';
+      year.value = '';
+      remoteId.value = '';
+      status.value = 'wanted';
+      note.value = '';
+      updateServiceOptions();
+      submitButton.textContent = 'Add request';
+      cancelButton.hidden = true;
+      formMessage.replaceChildren();
+    };
+
+    const startEdit = (item) => {
+      formSession += 1;
+      editingId = item.id;
+      editingVersion = item.version;
+      kind.value = item.kind;
+      title.value = item.title;
+      year.value = item.year === null || item.year === undefined ? '' : String(item.year);
+      remoteId.value = item.remoteId === null || item.remoteId === undefined ? '' : String(item.remoteId);
+      status.value = item.status;
+      note.value = item.note || '';
+      updateServiceOptions();
+      service.value = item.serviceId === null || item.serviceId === undefined ? '' : String(item.serviceId);
+      submitButton.textContent = 'Save changes';
+      cancelButton.hidden = false;
+      formMessage.replaceChildren();
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+
+    const renderList = (items) => {
+      if (items.length === 0) {
+        list.replaceChildren(h('div', { class: 'empty' }, 'No requests yet. Add a title to start the watchlist.'));
+        return;
+      }
+      list.replaceChildren(h('div', { class: 'list' }, items.map((item) => {
+        const linked = item.serviceId === null || item.serviceId === undefined
+          ? 'No linked service'
+          : ((services.find((entry) => entry.id === item.serviceId) || {}).name || 'Service #' + item.serviceId);
+        const statusClass = item.status === 'available' ? 'good' : item.status === 'requested' ? '' : 'warn';
+        const meta = [
+          item.year ? String(item.year) : null,
+          linked,
+          item.remoteId ? 'remote id ' + item.remoteId : null,
+        ].filter(Boolean).join(' · ');
+        const actions = [
+          h('button', { class: 'ghost small', type: 'button', onclick: () => startEdit(item) }, 'Edit'),
+        ];
+        if (item.status !== 'available') {
+          actions.push(h('button', {
+            class: 'ghost small', type: 'button',
+            onclick: async () => {
+              message.replaceChildren();
+              try {
+                await request('/api/v1/request/' + item.id, 'PUT', {
+                  version: item.version,
+                  kind: item.kind,
+                  title: item.title,
+                  year: item.year,
+                  serviceId: item.serviceId,
+                  remoteId: item.remoteId,
+                  status: item.status === 'wanted' ? 'requested' : 'available',
+                  note: item.note,
+                });
+                await refresh();
+              } catch (error) { message.replaceChildren(renderError(error.message)); }
+            },
+          }, item.status === 'wanted' ? 'Mark requested' : 'Mark available'));
+        }
+        actions.push(h('button', {
+          class: 'danger small', type: 'button',
+          onclick: async () => {
+            if (!confirm('Delete request for ' + item.title + '?')) return;
+            message.replaceChildren();
+            try {
+              await request('/api/v1/request/' + item.id, 'DELETE');
+              if (editingId === item.id) resetForm();
+              await refresh();
+            } catch (error) { message.replaceChildren(renderError(error.message)); }
+          },
+        }, 'Delete'));
+        return h('article', { class: 'list-item' },
+          h('div', { class: 'card-head' },
+            h('h3', {}, item.title + (item.year ? ' (' + item.year + ')' : '')),
+            h('span', { class: 'row' }, [
+              h('span', { class: 'badge' }, item.kind),
+              h('span', { class: 'badge ' + statusClass }, item.status),
+            ])
+          ),
+          h('div', { class: 'meta' }, meta),
+          item.note ? h('div', { class: 'meta' }, 'Note: ' + item.note) : null,
+          h('div', { class: 'actions' }, actions)
+        );
+      })));
+    };
+
+    const refresh = async () => {
+      const generation = ++requestsGeneration;
+      try {
+        const [items, serviceList] = await Promise.all([
+          request('/api/v1/request'),
+          request('/api/v1/service'),
+        ]);
+        if (generation !== requestsGeneration) return;
+        services = serviceList;
+        updateServiceOptions();
+        renderList(items);
+      } catch (error) {
+        if (generation !== requestsGeneration) return;
+        list.replaceChildren(renderError(error.message));
+      }
+    };
+
+    const form = h('form', {
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const session = formSession;
+        const editing = editingId;
+        formMessage.replaceChildren();
+        submitButton.disabled = true;
+        try {
+          if (editing !== null) {
+            await request('/api/v1/request/' + editing, 'PUT', payload());
+          } else {
+            await request('/api/v1/request', 'POST', payload());
+          }
+          if (formSession === session) resetForm();
+          await refresh();
+        } catch (error) {
+          if (formSession === session) formMessage.replaceChildren(renderError(error.message));
+        } finally {
+          submitButton.disabled = false;
+        }
+      },
+    },
+      h('div', { class: 'grid' },
+        h('div', { class: 'field' }, h('label', { for: 'request-kind' }, 'Kind'), kind),
+        h('div', { class: 'field' }, h('label', { for: 'request-title' }, 'Title'), title),
+        h('div', { class: 'field' }, h('label', { for: 'request-year' }, 'Year'), year),
+        h('div', { class: 'field' }, h('label', { for: 'request-service' }, 'Service'), service),
+        h('div', { class: 'field' }, h('label', { for: 'request-remote-id' }, 'Remote id'), remoteId),
+        h('div', { class: 'field' }, h('label', { for: 'request-status' }, 'Status'), status),
+        h('div', { class: 'field' }, h('label', { for: 'request-note' }, 'Note'), note)
+      ),
+      h('div', { class: 'row' }, submitButton, cancelButton),
+      formMessage
+    );
+
+    content.replaceChildren(
+      sectionHead('Requests & watchlist', h('button', {
+        class: 'ghost small', type: 'button', onclick: () => refresh(),
+      }, 'Refresh')),
+      form,
+      h('div', { class: 'spacer' }),
+      message,
+      list
+    );
+    refresh();
   }
 
   function loadServices(content) {
