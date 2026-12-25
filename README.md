@@ -107,7 +107,7 @@ HTTP (Axum)  ->  services  ->  repository traits  ->  SQLite implementation
 ```
 
 - Managed services are stored in SQLite with optimistic versions and masked API keys.
-- Outbound status and search calls share bounded concurrency and request timeouts.
+- Outbound status/search calls share a four-slot concurrency pool; library calls use an isolated two-slot pool so library reads cannot starve status or search.
 - Search queries enabled `prowlarr` services and wraps results with their service id/name.
 - Partial search results are returned if at least one Prowlarr succeeds; 502 is returned when all fail.
-- Library groups normalize common `id`/title/year/monitored/path fields while retaining the original service resource; groups are bounded to 5,000 items per service and 20,000 items total.
+- Library groups normalize common `id`/title/year/monitored/path fields while retaining the original service resource; groups are bounded to 5,000 filtered items per service and 20,000 items total, and set `truncated: true` when items were trimmed. Per-service errors are always preserved.

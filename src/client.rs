@@ -96,8 +96,6 @@ pub async fn search_prowlarr(
         .ok_or_else(|| "service returned invalid search response".to_string())
 }
 
-const MAX_LIBRARY_ITEMS: usize = 5000;
-
 pub async fn fetch_library(
     client: &Client,
     base_url: &str,
@@ -114,12 +112,10 @@ pub async fn fetch_library(
     let url = endpoint_url(base_url, path)?;
     let response = send_get(client, url, api_key).await?;
     let value = read_bounded_json(response, 8 * 1024 * 1024).await?;
-    let mut items = value
+    value
         .as_array()
         .cloned()
-        .ok_or_else(|| "service returned invalid library response".to_string())?;
-    items.truncate(MAX_LIBRARY_ITEMS);
-    Ok(items)
+        .ok_or_else(|| "service returned invalid library response".to_string())
 }
 
 async fn send_get(client: &Client, url: Url, api_key: &str) -> Result<reqwest::Response, String> {

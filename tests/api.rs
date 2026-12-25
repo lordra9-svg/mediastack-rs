@@ -659,6 +659,7 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
     assert_eq!(radarr["items"][0]["path"], "/movies/The Matrix");
     assert_eq!(radarr["items"][0]["resource"]["title"], "The Matrix");
     assert!(radarr.get("error").is_none());
+    assert!(radarr.get("truncated").is_none());
 
     let bad = groups
         .iter()

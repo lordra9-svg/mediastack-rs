@@ -47,8 +47,14 @@ pub struct LibraryGroup {
     pub service_name: String,
     pub kind: String,
     pub items: Vec<LibraryItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -14,7 +14,9 @@ const OUTBOUND_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const MAX_AGGREGATE_RESULTS: usize = 2000;
+const MAX_LIBRARY_ITEMS: usize = 5000;
 const MAX_AGGREGATE_LIBRARY_ITEMS: usize = 20_000;
+const LIBRARY_CONCURRENCY: usize = 2;
 const LIBRARY_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr"];
 const MASKED_SECRET: &str = "********";
 const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowlarr"];
@@ -47,6 +49,7 @@ pub struct ServiceRegistry {
     repository: Arc<dyn ServiceRepository>,
     client: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
+    library_slots: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -56,6 +59,7 @@ impl ServiceRegistry {
             repository,
             client: build_http_client(),
             slots: Arc::new(tokio::sync::Semaphore::new(OUTBOUND_CONCURRENCY)),
+            library_slots: Arc::new(tokio::sync::Semaphore::new(LIBRARY_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
         }
     }
@@ -322,7 +326,7 @@ impl ServiceRegistry {
         let mut expected = 0usize;
         for (position, service) in matching.into_iter().enumerate() {
             expected += 1;
-            let slots = self.slots.clone();
+            let slots = self.library_slots.clone();
             let repository = self.repository.clone();
             let client = self.client.clone();
             let query = query.map(str::to_string);
@@ -351,25 +355,17 @@ impl ServiceRegistry {
                         &service.kind,
                     )
                     .await?;
-                    let mut items = Vec::with_capacity(resources.len());
-                    for resource in resources {
-                        let item = normalize_library_item(&service, resource)?;
-                        if query.as_ref().is_none_or(|query| {
-                            item.title.to_lowercase().contains(&query.to_lowercase())
-                        }) {
-                            items.push(item);
-                        }
-                    }
-                    Ok(items)
+                    collect_library_items(&service, resources, query.as_deref())
                 }
                 .await;
 
                 let group = match result {
-                    Ok(items) => LibraryGroup {
+                    Ok((items, truncated)) => LibraryGroup {
                         service_id: service.id,
                         service_name: service.name,
                         kind: service.kind,
                         items,
+                        truncated,
                         error: None,
                     },
                     Err(error) => LibraryGroup {
@@ -377,6 +373,7 @@ impl ServiceRegistry {
                         service_name: service.name,
                         kind: service.kind,
                         items: Vec::new(),
+                        truncated: false,
                         error: Some(error),
                     },
                 };
@@ -390,15 +387,9 @@ impl ServiceRegistry {
             match joined {
                 Ok((position, mut group)) => {
                     let remaining = MAX_AGGREGATE_LIBRARY_ITEMS.saturating_sub(total_items);
-                    if group.items.len() > remaining {
-                        group.items.truncate(remaining);
-                    }
+                    trim_group_to_remaining(&mut group, remaining);
                     total_items += group.items.len();
                     collected.push((position, group));
-                    if total_items >= MAX_AGGREGATE_LIBRARY_ITEMS {
-                        tasks.abort_all();
-                        break;
-                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "a library task failed");
@@ -527,6 +518,37 @@ impl ServiceRegistry {
         }
 
         Ok(results)
+    }
+}
+
+fn collect_library_items(
+    service: &ManagedService,
+    resources: Vec<serde_json::Value>,
+    query: Option<&str>,
+) -> Result<(Vec<LibraryItem>, bool), String> {
+    let query = query.map(str::to_lowercase);
+    let mut items = Vec::new();
+    let mut truncated = false;
+    for resource in resources {
+        let item = normalize_library_item(service, resource)?;
+        if query
+            .as_ref()
+            .is_none_or(|query| item.title.to_lowercase().contains(query))
+        {
+            if items.len() < MAX_LIBRARY_ITEMS {
+                items.push(item);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    Ok((items, truncated))
+}
+
+fn trim_group_to_remaining(group: &mut LibraryGroup, remaining: usize) {
+    if group.items.len() > remaining {
+        group.items.truncate(remaining);
+        group.truncated = true;
     }
 }
 
@@ -713,5 +735,77 @@ mod tests {
                 "missing error for {property}"
             );
         }
+    }
+
+    fn test_service() -> ManagedService {
+        ManagedService {
+            id: 1,
+            version: 1,
+            name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            base_url: "http://localhost:7878".to_string(),
+            api_key: "secret".to_string(),
+            enable: true,
+            priority: 0,
+            added: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn library_filter_runs_before_item_cap_and_records_truncation() {
+        let service = test_service();
+        let mut resources: Vec<serde_json::Value> = (0..MAX_LIBRARY_ITEMS)
+            .map(|index| serde_json::json!({"id": index + 1, "title": format!("Movie {index}")}))
+            .collect();
+        resources.push(serde_json::json!({"id": 6000, "title": "Target Movie"}));
+
+        let (filtered, truncated) =
+            collect_library_items(&service, resources.clone(), Some("target")).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Target Movie");
+        assert!(!truncated);
+
+        let (all, truncated) = collect_library_items(&service, resources, None).unwrap();
+        assert_eq!(all.len(), MAX_LIBRARY_ITEMS);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn aggregate_cap_marks_only_trimmed_groups() {
+        let service = test_service();
+        let (items, _) = collect_library_items(
+            &service,
+            vec![
+                serde_json::json!({"id": 1, "title": "One"}),
+                serde_json::json!({"id": 2, "title": "Two"}),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut group = LibraryGroup {
+            service_id: 1,
+            service_name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            items,
+            truncated: false,
+            error: None,
+        };
+        trim_group_to_remaining(&mut group, 1);
+        assert_eq!(group.items.len(), 1);
+        assert!(group.truncated);
+
+        let mut empty = LibraryGroup {
+            service_id: 2,
+            service_name: "Sonarr".to_string(),
+            kind: "sonarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: Some("service returned HTTP 401".to_string()),
+        };
+        trim_group_to_remaining(&mut empty, 0);
+        assert!(!empty.truncated);
+        assert_eq!(empty.error.as_deref(), Some("service returned HTTP 401"));
     }
 }
