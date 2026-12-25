@@ -427,7 +427,7 @@ impl ServiceRegistry {
                             group.items.clear();
                             group.truncated = false;
                             group.error = Some(error);
-                            match group_metadata_bytes(&group) {
+                            match group_metadata_bytes(&group, group.truncated) {
                                 Ok(metadata) => {
                                     let fallback = metadata.saturating_add(separator);
                                     if fallback <= remaining_bytes {
@@ -623,13 +623,13 @@ fn library_item_bytes(item: &LibraryItem) -> Result<usize, String> {
         .map_err(|_| "could not serialize library response".to_string())
 }
 
-fn group_metadata_bytes(group: &LibraryGroup) -> Result<usize, String> {
+fn group_metadata_bytes(group: &LibraryGroup, truncated: bool) -> Result<usize, String> {
     let probe = LibraryGroup {
         service_id: group.service_id,
         service_name: group.service_name.clone(),
         kind: group.kind.clone(),
         items: Vec::new(),
-        truncated: true,
+        truncated,
         error: group.error.clone(),
     };
     serde_json::to_vec(&probe)
@@ -652,7 +652,15 @@ fn fit_group_to_budget(
     remaining_total_bytes: usize,
     separator: usize,
 ) -> Result<Option<usize>, String> {
-    let reserved = group_metadata_bytes(group)?.saturating_add(separator);
+    let complete_bytes = serde_json::to_vec(group)
+        .map(|bytes| bytes.len())
+        .map_err(|_| "could not serialize library response".to_string())?;
+    let complete_total = complete_bytes.saturating_add(separator);
+    if group.items.len() <= remaining_items && complete_total <= remaining_total_bytes {
+        return Ok(Some(complete_total));
+    }
+
+    let reserved = group_metadata_bytes(group, true)?.saturating_add(separator);
     if reserved > remaining_total_bytes {
         return Ok(None);
     }
@@ -998,19 +1006,39 @@ mod tests {
             truncated: false,
             error: Some("service returned HTTP 401".to_string()),
         };
-        let metadata = group_metadata_bytes(&group).unwrap();
+        let metadata = group_metadata_bytes(&group, false).unwrap();
+        let truncated_metadata = group_metadata_bytes(&group, true).unwrap();
+        assert!(truncated_metadata > metadata);
         let mut too_tight = group.clone();
         assert!(
             fit_group_to_budget(&mut too_tight, 10, metadata - 1, 0)
                 .unwrap()
                 .is_none()
         );
-        let mut exact = group;
+        let mut exact = group.clone();
         let used = fit_group_to_budget(&mut exact, 10, metadata, 0)
             .unwrap()
             .unwrap();
         assert_eq!(used, metadata);
+        assert!(!exact.truncated);
         assert_eq!(exact.error.as_deref(), Some("service returned HTTP 401"));
+
+        let mut item_group = group.clone();
+        item_group.items.push(
+            normalize_library_item(
+                &test_service(),
+                serde_json::json!({"id": 1, "title": "One"}),
+            )
+            .unwrap(),
+        );
+        let mut cannot_trim = item_group.clone();
+        assert!(
+            fit_group_to_budget(&mut cannot_trim, 10, metadata, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cannot_trim.items.len(), 1);
+        assert!(!cannot_trim.truncated);
 
         let envelope = library_envelope_bytes().unwrap();
         let empty = serde_json::to_vec(&LibraryResponse {

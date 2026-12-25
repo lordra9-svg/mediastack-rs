@@ -35,11 +35,41 @@ pub struct LibraryQuery {
 const LIBRARY_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const LIBRARY_DELIVERY_CHUNK: usize = 64 * 1024;
 
+struct AdmissionLease {
+    permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    released: tokio::sync::Notify,
+}
+
+impl AdmissionLease {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            permit: std::sync::Mutex::new(Some(permit)),
+            released: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn release(&self) {
+        let permit = self.permit.lock().ok().and_then(|mut guard| guard.take());
+        if permit.is_some() {
+            drop(permit);
+            self.released.notify_one();
+        }
+    }
+}
+
+struct AdmissionHandle(std::sync::Arc<AdmissionLease>);
+
+impl Drop for AdmissionHandle {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 enum LibraryDeliveryState {
     Active {
         receiver: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
         deadline: tokio::time::Instant,
-        _admission: tokio::sync::OwnedSemaphorePermit,
+        _admission: AdmissionHandle,
     },
     Done,
 }
@@ -63,14 +93,23 @@ pub async fn library(
         serde_json::to_vec(&response)
             .map_err(|error| ApiError::from(ServiceError::Internal(anyhow::Error::new(error))))?,
     );
+    let lease = AdmissionLease::new(admission);
     let deadline = tokio::time::Instant::now() + LIBRARY_DELIVERY_TIMEOUT;
+    let timer_lease = lease.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {}
+            _ = timer_lease.released.notified() => return,
+        }
+        timer_lease.release();
+    });
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
     tokio::spawn(async move {
         let mut offset = 0usize;
         while offset < body.len() {
             let end = (offset + LIBRARY_DELIVERY_CHUNK).min(body.len());
-            match tokio::time::timeout_at(deadline, sender.send(Ok(body.slice(offset..end)))).await
-            {
+            let chunk = Bytes::copy_from_slice(&body[offset..end]);
+            match tokio::time::timeout_at(deadline, sender.send(Ok(chunk))).await {
                 Ok(Ok(())) => offset = end,
                 Ok(Err(_)) => return,
                 Err(_) => {
@@ -84,7 +123,7 @@ pub async fn library(
         LibraryDeliveryState::Active {
             receiver,
             deadline,
-            _admission: admission,
+            _admission: AdmissionHandle(lease),
         },
         |state| async move {
             match state {
