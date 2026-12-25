@@ -96,6 +96,28 @@ pub async fn search_prowlarr(
         .ok_or_else(|| "service returned invalid search response".to_string())
 }
 
+pub async fn fetch_library(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    kind: &str,
+) -> Result<Vec<Value>, String> {
+    let path = match kind {
+        "radarr" => "/api/v3/movie",
+        "sonarr" => "/api/v3/series",
+        "lidarr" => "/api/v1/artist",
+        "readarr" => "/api/v1/author",
+        _ => return Err("unsupported service kind".to_string()),
+    };
+    let url = endpoint_url(base_url, path)?;
+    let response = send_get(client, url, api_key).await?;
+    let value = read_bounded_json(response, 8 * 1024 * 1024).await?;
+    value
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "service returned invalid library response".to_string())
+}
+
 async fn send_get(client: &Client, url: Url, api_key: &str) -> Result<reqwest::Response, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));

@@ -5,13 +5,22 @@ use serde::Serialize;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
-use crate::models::{ManagedService, ServiceStatus, UnifiedSearchResult};
+use crate::models::{
+    LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ServiceStatus, UnifiedSearchResult,
+};
 use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
 
 const OUTBOUND_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const MAX_AGGREGATE_RESULTS: usize = 2000;
+const MAX_LIBRARY_ITEMS: usize = 5000;
+const MAX_LIBRARY_BYTES_PER_SERVICE: usize = 1024 * 1024;
+const MAX_AGGREGATE_LIBRARY_ITEMS: usize = 20_000;
+const MAX_AGGREGATE_LIBRARY_BYTES: usize = 4 * 1024 * 1024;
+const LIBRARY_CONCURRENCY: usize = 2;
+const LIBRARY_REQUEST_CONCURRENCY: usize = 2;
+const LIBRARY_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr"];
 const MASKED_SECRET: &str = "********";
 const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowlarr"];
 
@@ -43,6 +52,8 @@ pub struct ServiceRegistry {
     repository: Arc<dyn ServiceRepository>,
     client: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
+    library_slots: Arc<tokio::sync::Semaphore>,
+    library_requests: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -52,6 +63,8 @@ impl ServiceRegistry {
             repository,
             client: build_http_client(),
             slots: Arc::new(tokio::sync::Semaphore::new(OUTBOUND_CONCURRENCY)),
+            library_slots: Arc::new(tokio::sync::Semaphore::new(LIBRARY_CONCURRENCY)),
+            library_requests: Arc::new(tokio::sync::Semaphore::new(LIBRARY_REQUEST_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
         }
     }
@@ -261,6 +274,206 @@ impl ServiceRegistry {
         Ok(collected.into_iter().map(|(_, status)| status).collect())
     }
 
+    pub async fn library(
+        &self,
+        kind: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<(LibraryResponse, tokio::sync::OwnedSemaphorePermit), ServiceError> {
+        let admission = self
+            .library_requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ServiceError::TooManyRequests("library service is busy; try again".to_string())
+            })?;
+        let mut errors = Vec::new();
+        let kind_filter = match kind.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => match LIBRARY_KINDS
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(raw))
+            {
+                Some(canonical) => Some((*canonical).to_string()),
+                None => {
+                    errors.push(
+                        ValidationError::new(
+                            "kind",
+                            format!("Kind must be one of {}", LIBRARY_KINDS.join(", ")),
+                        )
+                        .with_attempted(raw),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let query = query.map(str::trim).filter(|value| !value.is_empty());
+        if query.is_some_and(|value| value.chars().count() > 200) {
+            errors.push(ValidationError::new(
+                "query",
+                "Search query must be at most 200 characters",
+            ));
+        }
+        if !errors.is_empty() {
+            return Err(ServiceError::Validation(errors));
+        }
+
+        let matching: Vec<ManagedService> = self
+            .repository
+            .list()
+            .await?
+            .into_iter()
+            .filter(|service| {
+                service.enable
+                    && LIBRARY_KINDS.contains(&service.kind.as_str())
+                    && kind_filter
+                        .as_ref()
+                        .is_none_or(|kind| kind == &service.kind)
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok((
+                LibraryResponse {
+                    groups: Vec::new(),
+                    groups_truncated: false,
+                },
+                admission,
+            ));
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut expected = 0usize;
+        for (position, service) in matching.into_iter().enumerate() {
+            expected += 1;
+            let slots = self.library_slots.clone();
+            let repository = self.repository.clone();
+            let client = self.client.clone();
+            let query = query.map(str::to_string);
+            tasks.spawn(async move {
+                let result = async {
+                    let _permit = match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return Err("service limiter was closed".to_string()),
+                        Err(_) => return Err("timed out waiting for a service slot".to_string()),
+                    };
+                    match repository.get(service.id).await {
+                        Ok(Some(current))
+                            if current.enable
+                                && LIBRARY_KINDS.contains(&current.kind.as_str())
+                                && current.version == service.version => {}
+                        Ok(_) => {
+                            return Err("service changed before the request was sent".to_string());
+                        }
+                        Err(_) => return Err("could not reload service settings".to_string()),
+                    }
+                    let resources = client::fetch_library(
+                        &client,
+                        &service.base_url,
+                        &service.api_key,
+                        &service.kind,
+                    )
+                    .await?;
+                    collect_library_items(&service, resources, query.as_deref())
+                }
+                .await;
+
+                let group = match result {
+                    Ok((items, truncated)) => LibraryGroup {
+                        service_id: service.id,
+                        service_name: service.name,
+                        kind: service.kind,
+                        items,
+                        truncated,
+                        error: None,
+                    },
+                    Err(error) => LibraryGroup {
+                        service_id: service.id,
+                        service_name: service.name,
+                        kind: service.kind,
+                        items: Vec::new(),
+                        truncated: false,
+                        error: Some(error),
+                    },
+                };
+                (position, group)
+            });
+        }
+
+        let mut collected: Vec<(usize, LibraryGroup, usize)> = Vec::with_capacity(expected);
+        let mut total_items = 0usize;
+        let mut groups_truncated = false;
+        let mut total_group_bytes = 0usize;
+        let envelope_bytes = library_envelope_bytes(false).map_err(ServiceError::Internal)?;
+        let truncated_envelope_bytes =
+            library_envelope_bytes(true).map_err(ServiceError::Internal)?;
+        let mut total_bytes = envelope_bytes;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((position, mut group)) => {
+                    let separator = usize::from(!collected.is_empty());
+                    let remaining_items = MAX_AGGREGATE_LIBRARY_ITEMS.saturating_sub(total_items);
+                    let remaining_bytes = MAX_AGGREGATE_LIBRARY_BYTES.saturating_sub(total_bytes);
+                    match fit_group_to_budget(
+                        &mut group,
+                        remaining_items,
+                        remaining_bytes,
+                        separator,
+                    ) {
+                        Ok(Some(used_bytes)) => {
+                            let group_bytes = used_bytes.saturating_sub(separator);
+                            total_items += group.items.len();
+                            total_group_bytes = total_group_bytes.saturating_add(group_bytes);
+                            total_bytes = total_bytes.saturating_add(used_bytes);
+                            collected.push((position, group, group_bytes));
+                        }
+                        Ok(None) => {
+                            groups_truncated = true;
+                        }
+                        Err(error) => {
+                            group.items.clear();
+                            group.truncated = false;
+                            group.error = Some(error);
+                            match group_metadata_bytes(&group, group.truncated) {
+                                Ok(metadata) => {
+                                    let fallback = metadata.saturating_add(separator);
+                                    if fallback <= remaining_bytes {
+                                        total_group_bytes =
+                                            total_group_bytes.saturating_add(metadata);
+                                        total_bytes = total_bytes.saturating_add(fallback);
+                                        collected.push((position, group, metadata));
+                                    } else {
+                                        groups_truncated = true;
+                                    }
+                                }
+                                Err(_) => groups_truncated = true,
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a library task failed");
+                }
+            }
+        }
+        collected.sort_by_key(|(position, _, _)| *position);
+        if groups_truncated {
+            trim_groups_for_truncated_envelope(
+                &mut collected,
+                &mut total_group_bytes,
+                truncated_envelope_bytes,
+                MAX_AGGREGATE_LIBRARY_BYTES,
+            );
+        }
+
+        Ok((
+            LibraryResponse {
+                groups: collected.into_iter().map(|(_, group, _)| group).collect(),
+                groups_truncated,
+            },
+            admission,
+        ))
+    }
+
     pub async fn search(
         &self,
         query: Option<&str>,
@@ -379,6 +592,183 @@ impl ServiceRegistry {
 
         Ok(results)
     }
+}
+
+fn collect_library_items(
+    service: &ManagedService,
+    resources: Vec<serde_json::Value>,
+    query: Option<&str>,
+) -> Result<(Vec<LibraryItem>, bool), String> {
+    let query = query.map(str::to_lowercase);
+    let mut items = Vec::new();
+    let mut retained_bytes = 2usize;
+    let mut truncated = false;
+    for resource in resources {
+        if let Some(query) = query.as_ref() {
+            let Some(title) = raw_library_title(service, &resource) else {
+                continue;
+            };
+            if !title.to_lowercase().contains(query) {
+                continue;
+            }
+        }
+        if items.len() >= MAX_LIBRARY_ITEMS || retained_bytes >= MAX_LIBRARY_BYTES_PER_SERVICE {
+            truncated = true;
+            break;
+        }
+        let item = normalize_library_item(service, resource)?;
+        let item_bytes = library_item_bytes(&item)?;
+        let framing = usize::from(!items.is_empty());
+        let needed = retained_bytes
+            .saturating_add(framing)
+            .saturating_add(item_bytes);
+        if needed <= MAX_LIBRARY_BYTES_PER_SERVICE {
+            retained_bytes = needed;
+            items.push(item);
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    Ok((items, truncated))
+}
+
+fn library_item_bytes(item: &LibraryItem) -> Result<usize, String> {
+    serde_json::to_vec(item)
+        .map(|bytes| bytes.len())
+        .map_err(|_| "could not serialize library response".to_string())
+}
+
+fn group_metadata_bytes(group: &LibraryGroup, truncated: bool) -> Result<usize, String> {
+    let probe = LibraryGroup {
+        service_id: group.service_id,
+        service_name: group.service_name.clone(),
+        kind: group.kind.clone(),
+        items: Vec::new(),
+        truncated,
+        error: group.error.clone(),
+    };
+    serde_json::to_vec(&probe)
+        .map(|bytes| bytes.len())
+        .map_err(|_| "could not serialize library response".to_string())
+}
+
+fn library_envelope_bytes(truncated: bool) -> Result<usize, anyhow::Error> {
+    serde_json::to_vec(&LibraryResponse {
+        groups: Vec::new(),
+        groups_truncated: truncated,
+    })
+    .map(|bytes| bytes.len())
+    .map_err(anyhow::Error::new)
+}
+
+fn trim_groups_for_truncated_envelope(
+    collected: &mut Vec<(usize, LibraryGroup, usize)>,
+    total_group_bytes: &mut usize,
+    envelope_bytes: usize,
+    max_bytes: usize,
+) {
+    while !collected.is_empty()
+        && envelope_bytes
+            .saturating_add(*total_group_bytes)
+            .saturating_add(collected.len().saturating_sub(1))
+            > max_bytes
+    {
+        if let Some((_, _, group_bytes)) = collected.pop() {
+            *total_group_bytes = (*total_group_bytes).saturating_sub(group_bytes);
+        }
+    }
+}
+
+fn fit_group_to_budget(
+    group: &mut LibraryGroup,
+    remaining_items: usize,
+    remaining_total_bytes: usize,
+    separator: usize,
+) -> Result<Option<usize>, String> {
+    let complete_bytes = serde_json::to_vec(group)
+        .map(|bytes| bytes.len())
+        .map_err(|_| "could not serialize library response".to_string())?;
+    let complete_total = complete_bytes.saturating_add(separator);
+    if group.items.len() <= remaining_items && complete_total <= remaining_total_bytes {
+        return Ok(Some(complete_total));
+    }
+
+    let reserved = group_metadata_bytes(group, true)?.saturating_add(separator);
+    if reserved > remaining_total_bytes {
+        return Ok(None);
+    }
+    let item_budget = remaining_total_bytes - reserved;
+    let mut kept_items = 0usize;
+    let mut kept_bytes = 0usize;
+    for item in &group.items {
+        if kept_items >= remaining_items {
+            break;
+        }
+        let item_bytes = library_item_bytes(item)?;
+        let framing = usize::from(kept_items > 0);
+        let needed = kept_bytes
+            .saturating_add(framing)
+            .saturating_add(item_bytes);
+        if needed > item_budget {
+            break;
+        }
+        kept_bytes = needed;
+        kept_items += 1;
+    }
+    if kept_items < group.items.len() {
+        group.items.truncate(kept_items);
+        group.truncated = true;
+    }
+    Ok(Some(reserved.saturating_add(kept_bytes)))
+}
+
+fn raw_library_title<'a>(
+    service: &ManagedService,
+    resource: &'a serde_json::Value,
+) -> Option<&'a str> {
+    match service.kind.as_str() {
+        "radarr" | "sonarr" => resource.get("title"),
+        "lidarr" => resource.get("artistName"),
+        "readarr" => resource.get("authorName").or_else(|| resource.get("name")),
+        _ => None,
+    }
+    .and_then(serde_json::Value::as_str)
+}
+
+fn normalize_library_item(
+    service: &ManagedService,
+    resource: serde_json::Value,
+) -> Result<LibraryItem, String> {
+    let remote_id = resource
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "service returned invalid library response".to_string())?;
+    let title = raw_library_title(service, &resource)
+        .ok_or_else(|| "service returned invalid library response".to_string())?
+        .to_string();
+    let year = resource
+        .get("year")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
+    let monitored = resource
+        .get("monitored")
+        .and_then(serde_json::Value::as_bool);
+    let path = resource
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(LibraryItem {
+        service_id: service.id,
+        service_name: service.name.clone(),
+        kind: service.kind.clone(),
+        remote_id,
+        title,
+        year,
+        monitored,
+        path,
+    })
 }
 
 async fn load_and_fetch_status(
@@ -522,5 +912,236 @@ mod tests {
                 "missing error for {property}"
             );
         }
+    }
+
+    fn test_service() -> ManagedService {
+        ManagedService {
+            id: 1,
+            version: 1,
+            name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            base_url: "http://localhost:7878".to_string(),
+            api_key: "secret".to_string(),
+            enable: true,
+            priority: 0,
+            added: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn library_filter_runs_before_item_cap_and_records_truncation() {
+        let service = test_service();
+        let mut resources: Vec<serde_json::Value> = (0..MAX_LIBRARY_ITEMS)
+            .map(|index| serde_json::json!({"id": index + 1, "title": format!("Movie {index}")}))
+            .collect();
+        resources.push(serde_json::json!({"title": "Other"}));
+        resources.push(serde_json::json!({"id": 6000, "title": "Target Movie"}));
+        resources.push(serde_json::json!({"id": 7000}));
+
+        let (filtered, truncated) =
+            collect_library_items(&service, resources.clone(), Some("target")).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Target Movie");
+        assert!(!truncated);
+
+        let (all, truncated) = collect_library_items(&service, resources, None).unwrap();
+        assert_eq!(all.len(), MAX_LIBRARY_ITEMS);
+        assert!(truncated);
+
+        let mut matching_cap: Vec<serde_json::Value> = (0..MAX_LIBRARY_ITEMS)
+            .map(|index| serde_json::json!({"id": index + 1, "title": format!("Match {index}")}))
+            .collect();
+        matching_cap.push(serde_json::json!({"id": 9000, "title": "Other"}));
+        let (matched, truncated) =
+            collect_library_items(&service, matching_cap, Some("match")).unwrap();
+        assert_eq!(matched.len(), MAX_LIBRARY_ITEMS);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn library_byte_cap_truncates_large_groups() {
+        let service = test_service();
+        let big_title = "x".repeat(600_000);
+        let resources = vec![
+            serde_json::json!({"id": 1, "title": big_title}),
+            serde_json::json!({"id": 2, "title": "y".repeat(600_000)}),
+        ];
+        let (items, truncated) = collect_library_items(&service, resources, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn library_byte_cap_includes_array_framing() {
+        let service = test_service();
+        let base =
+            normalize_library_item(&service, serde_json::json!({"id": 1, "title": "x"})).unwrap();
+        let base_bytes = library_item_bytes(&base).unwrap();
+        let title_len = MAX_LIBRARY_BYTES_PER_SERVICE - base_bytes;
+        let resources = vec![serde_json::json!({"id": 1, "title": "x".repeat(title_len)})];
+        let (items, truncated) = collect_library_items(&service, resources, None).unwrap();
+        assert!(items.is_empty());
+        assert!(truncated);
+    }
+
+    #[test]
+    fn aggregate_caps_trim_groups_by_count_and_bytes() {
+        let service = test_service();
+        let (items, _) = collect_library_items(
+            &service,
+            vec![
+                serde_json::json!({"id": 1, "title": "One"}),
+                serde_json::json!({"id": 2, "title": "Two"}),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut group = LibraryGroup {
+            service_id: 1,
+            service_name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            items,
+            truncated: false,
+            error: None,
+        };
+        let used = fit_group_to_budget(&mut group, 1, MAX_AGGREGATE_LIBRARY_BYTES, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.items.len(), 1);
+        assert!(group.truncated);
+        assert!(used > 0);
+
+        let mut byte_limited = LibraryGroup {
+            service_id: 2,
+            service_name: "Sonarr".to_string(),
+            kind: "sonarr".to_string(),
+            items: group.items.clone(),
+            truncated: false,
+            error: None,
+        };
+        let fitted = fit_group_to_budget(&mut byte_limited, 10, 0, 1).unwrap();
+        assert!(fitted.is_none());
+        assert_eq!(byte_limited.items.len(), 1);
+        assert!(!byte_limited.truncated);
+
+        let mut empty = LibraryGroup {
+            service_id: 3,
+            service_name: "Lidarr".to_string(),
+            kind: "lidarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: Some("service returned HTTP 401".to_string()),
+        };
+        assert!(fit_group_to_budget(&mut empty, 0, 0, 1).unwrap().is_none());
+        assert!(!empty.truncated);
+        assert_eq!(empty.error.as_deref(), Some("service returned HTTP 401"));
+    }
+
+    #[test]
+    fn group_metadata_must_fit_remaining_budget_and_envelope_is_reserved() {
+        let group = LibraryGroup {
+            service_id: 1,
+            service_name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: Some("service returned HTTP 401".to_string()),
+        };
+        let metadata = group_metadata_bytes(&group, false).unwrap();
+        let truncated_metadata = group_metadata_bytes(&group, true).unwrap();
+        assert!(truncated_metadata > metadata);
+        let mut too_tight = group.clone();
+        assert!(
+            fit_group_to_budget(&mut too_tight, 10, metadata - 1, 0)
+                .unwrap()
+                .is_none()
+        );
+        let mut exact = group.clone();
+        let used = fit_group_to_budget(&mut exact, 10, metadata, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(used, metadata);
+        assert!(!exact.truncated);
+        assert_eq!(exact.error.as_deref(), Some("service returned HTTP 401"));
+
+        let mut item_group = group.clone();
+        item_group.items.push(
+            normalize_library_item(
+                &test_service(),
+                serde_json::json!({"id": 1, "title": "One"}),
+            )
+            .unwrap(),
+        );
+        let mut cannot_trim = item_group.clone();
+        assert!(
+            fit_group_to_budget(&mut cannot_trim, 10, metadata, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(cannot_trim.items.len(), 1);
+        assert!(!cannot_trim.truncated);
+
+        let envelope_false = library_envelope_bytes(false).unwrap();
+        let envelope_true = library_envelope_bytes(true).unwrap();
+        assert!(envelope_true > envelope_false);
+        let empty = serde_json::to_vec(&LibraryResponse {
+            groups: Vec::new(),
+            groups_truncated: false,
+        })
+        .unwrap();
+        assert_eq!(envelope_false, empty.len());
+        let truncated = LibraryResponse {
+            groups: Vec::new(),
+            groups_truncated: true,
+        };
+        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), envelope_true);
+
+        let make_group = |id: i64| LibraryGroup {
+            service_id: id,
+            service_name: format!("Service {id}"),
+            kind: "radarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: None,
+        };
+        let group_a = make_group(1);
+        let bytes_a = serde_json::to_vec(&group_a).unwrap().len();
+        let group_b = make_group(2);
+        let bytes_b = serde_json::to_vec(&group_b).unwrap().len();
+
+        // One group fits exactly without the groupsTruncated flag.
+        let without_flag = LibraryResponse {
+            groups: vec![group_a.clone()],
+            groups_truncated: false,
+        };
+        assert_eq!(
+            serde_json::to_vec(&without_flag).unwrap().len(),
+            envelope_false + bytes_a
+        );
+
+        // The same group fits exactly when the flag is emitted.
+        let mut exact_with_flag = vec![(0usize, group_a.clone(), bytes_a)];
+        let mut flag_total = bytes_a;
+        trim_groups_for_truncated_envelope(
+            &mut exact_with_flag,
+            &mut flag_total,
+            envelope_true,
+            envelope_true + bytes_a,
+        );
+        assert_eq!(exact_with_flag.len(), 1);
+
+        // Two groups fit without the flag but the second is removed to make room for it.
+        let mut needs_flag = vec![(0usize, group_a, bytes_a), (1usize, group_b, bytes_b)];
+        let mut needs_total = bytes_a + bytes_b;
+        trim_groups_for_truncated_envelope(
+            &mut needs_flag,
+            &mut needs_total,
+            envelope_true,
+            envelope_false + bytes_a + 1 + bytes_b,
+        );
+        assert_eq!(needs_flag.len(), 1);
+        assert_eq!(needs_total, bytes_a);
     }
 }

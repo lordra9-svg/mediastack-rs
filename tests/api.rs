@@ -93,6 +93,142 @@ async fn mock_search(
     .into_response()
 }
 
+async fn mock_movies(State(expected): State<&'static str>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!([
+        {"id": 1, "title": "The Matrix", "year": 1999, "monitored": true, "path": "/movies/The Matrix"},
+        {"id": 2, "title": "Arrival", "year": 2016, "monitored": false}
+    ]))
+    .into_response()
+}
+
+async fn mock_series(State(expected): State<&'static str>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!([
+        {"id": 10, "title": "Severance", "year": 2022, "monitored": true, "path": "/series/Severance"}
+    ]))
+    .into_response()
+}
+
+async fn mock_artists(State(expected): State<&'static str>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!([
+        {"id": 20, "artistName": "The Beatles", "monitored": true, "path": "/music/The Beatles"}
+    ]))
+    .into_response()
+}
+
+async fn mock_authors(State(expected): State<&'static str>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!([
+        {"id": 30, "name": "Frank Herbert", "monitored": true, "path": "/books/Frank Herbert"}
+    ]))
+    .into_response()
+}
+
+#[derive(Clone)]
+struct SlowState {
+    expected: &'static str,
+    entered: std::sync::Arc<tokio::sync::Barrier>,
+    release: std::sync::Arc<tokio::sync::Barrier>,
+}
+
+async fn mock_slow_movies(State(state): State<SlowState>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(state.expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    state.entered.wait().await;
+    state.release.wait().await;
+    Json(json!([])).into_response()
+}
+
+#[tokio::test]
+async fn library_admission_budget_rejects_concurrent_overload() {
+    let entered = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let release = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v3/movie", get(mock_slow_movies))
+            .with_state(SlowState {
+                expected: "secret",
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+    )
+    .await;
+    let app = test_app().await;
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+
+    let first = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::builder())
+                    .uri("/api/v1/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    let second = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::builder())
+                    .uri("/api/v1/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    entered.wait().await;
+    let overload = app
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/library")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overload.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = response_json(overload).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("library service is busy")
+    );
+    release.wait().await;
+    let (first_response, second_response) = tokio::join!(first, second);
+    assert_eq!(first_response.unwrap().status(), StatusCode::OK);
+    assert_eq!(second_response.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn system_status_matches_mediastack_resource() {
     let app = test_app().await;
@@ -552,6 +688,157 @@ async fn search_aggregates_prowlarr_results_and_reports_all_failures() {
             .as_array()
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v3/movie", get(mock_movies))
+            .route("/api/v3/series", get(mock_series))
+            .route("/api/v1/artist", get(mock_artists))
+            .route("/api/v1/author", get(mock_authors))
+            .with_state("secret"),
+    )
+    .await;
+    let app = test_app().await;
+
+    for (name, kind, api_key) in [
+        ("Radarr", "radarr", "secret"),
+        ("Radarr Bad", "radarr", "wrong"),
+        ("Sonarr", "sonarr", "secret"),
+        ("Lidarr", "lidarr", "secret"),
+        ("Readarr", "readarr", "secret"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                authed(Request::post("/api/v1/service"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"name":"{name}","kind":"{kind}","baseUrl":"{mock_url}","apiKey":"{api_key}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{name}");
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/library")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    assert!(response.get("groupsTruncated").is_none());
+    let groups = response["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 5);
+
+    let radarr = groups
+        .iter()
+        .find(|group| group["serviceName"] == "Radarr")
+        .unwrap();
+    assert_eq!(radarr["kind"], "radarr");
+    assert_eq!(radarr["items"].as_array().unwrap().len(), 2);
+    assert_eq!(radarr["items"][0]["remoteId"], 1);
+    assert_eq!(radarr["items"][0]["title"], "The Matrix");
+    assert_eq!(radarr["items"][0]["year"], 1999);
+    assert_eq!(radarr["items"][0]["monitored"], true);
+    assert_eq!(radarr["items"][0]["path"], "/movies/The Matrix");
+    assert!(radarr["items"][0].get("resource").is_none());
+    assert!(radarr.get("error").is_none());
+    assert!(radarr.get("truncated").is_none());
+
+    let bad = groups
+        .iter()
+        .find(|group| group["serviceName"] == "Radarr Bad")
+        .unwrap();
+    assert_eq!(bad["items"].as_array().unwrap().len(), 0);
+    assert_eq!(bad["error"], "service returned HTTP 401");
+
+    let sonarr = groups
+        .iter()
+        .find(|group| group["serviceName"] == "Sonarr")
+        .unwrap();
+    assert_eq!(sonarr["items"][0]["title"], "Severance");
+    let lidarr = groups
+        .iter()
+        .find(|group| group["serviceName"] == "Lidarr")
+        .unwrap();
+    assert_eq!(lidarr["items"][0]["title"], "The Beatles");
+    let readarr = groups
+        .iter()
+        .find(|group| group["serviceName"] == "Readarr")
+        .unwrap();
+    assert_eq!(readarr["items"][0]["title"], "Frank Herbert");
+
+    let filtered = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/library?kind=radarr&query=MATRIX")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let filtered = response_json(filtered).await;
+    let filtered = filtered["groups"].as_array().unwrap();
+    assert_eq!(filtered.len(), 2);
+    let good = filtered
+        .iter()
+        .find(|group| group["serviceName"] == "Radarr")
+        .unwrap();
+    assert_eq!(good["items"].as_array().unwrap().len(), 1);
+    assert_eq!(good["items"][0]["title"], "The Matrix");
+
+    let invalid_kind = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/library?kind=prowlarr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_kind.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(invalid_kind).await;
+    assert!(
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| { error["propertyName"] == "kind" && error["errorMessage"].is_string() })
+    );
+
+    let long_query = format!("/api/v1/library?query={}", "a".repeat(201));
+    let too_long = app
+        .oneshot(
+            authed(Request::builder())
+                .uri(long_query)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_long.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(too_long).await;
+    assert!(
+        errors
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| { error["propertyName"] == "query" && error["errorMessage"].is_string() })
     );
 }
 

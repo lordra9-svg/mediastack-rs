@@ -28,6 +28,44 @@ pub struct RemoteStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibraryItem {
+    pub service_id: i64,
+    pub service_name: String,
+    pub kind: String,
+    pub remote_id: i64,
+    pub title: String,
+    pub year: Option<i32>,
+    pub monitored: Option<bool>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryGroup {
+    pub service_id: i64,
+    pub service_name: String,
+    pub kind: String,
+    pub items: Vec<LibraryItem>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryResponse {
+    pub groups: Vec<LibraryGroup>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub groups_truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceStatus {
     pub service_id: i64,
     pub name: String,
