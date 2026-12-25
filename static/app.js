@@ -115,6 +115,17 @@
   }
 
   function renderAuth() {
+    if (isInsecureRemote()) {
+      replace(h('div', { class: 'app-shell' },
+        transportWarning(),
+        h('div', { class: 'panel auth-wrap' },
+          h('h1', {}, 'Media', h('span', {}, 'Stack')),
+          h('p', { class: 'muted' }, 'Sign-in is disabled over plain HTTP on a non-loopback host. Open MediaStack over HTTPS or from localhost.'),
+          h('button', { class: 'primary', type: 'button', onclick: () => window.location.reload() }, 'Retry')
+        )
+      ));
+      return;
+    }
     const isSetup = state.setupRequired;
     const message = h('div');
     const username = h('input', { id: 'auth-username', autocomplete: 'username', required: true });
@@ -371,6 +382,14 @@
   }
 
   function loadServices(content) {
+    if (isInsecureRemote()) {
+      content.replaceChildren(
+        sectionHead('Managed services'),
+        transportWarning(),
+        h('p', { class: 'muted' }, 'Service management is disabled over plain HTTP on a non-loopback host. Open MediaStack over HTTPS or from localhost.')
+      );
+      return;
+    }
     const list = h('div');
     const message = h('div');
     const name = h('input', { id: 'service-name', placeholder: 'Radarr', required: true });
