@@ -11,10 +11,10 @@ unified library browsing, release search, and service management.
 The public API lives under `/api/v1`:
 
 - `GET /health`
-- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`; `status` returns `authRevision`, `setup`/`login` accept an optional `authRevision` and reject stale attempts with 409, and `logout` revokes all sessions and advances the revision
+- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`; `status` returns `authRevision`, `setup`/`login` accept an optional `authRevision` and reject stale attempts with 409, and `logout` atomically revokes all sessions and advances the revision. Session cookies are revision-scoped (`mediastack_session_r<revision>`), so a delayed response from an older revision cannot overwrite a newer sign-in cookie; logout clears only the cookie for the revision it revoked and rejects cross-origin browser requests.
 - `GET /api/v1/system/status`
 - Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}` (`DELETE` accepts an optional optimistic `version` query parameter)
-- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint; when `id` is supplied, a blank or masked `apiKey` tests with the stored key unless `baseUrl` changes
+- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint; when `id` is supplied, a blank or masked `apiKey` tests with the stored key only for an enabled service and only when the optional `version` still matches (unless `baseUrl` changes, which requires an explicit key), and the row is rechecked after queueing before the probe is sent
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services

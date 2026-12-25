@@ -46,11 +46,12 @@
     }
     if (!response.ok) {
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && generation === authGeneration) {
-        authGeneration += 1;
+        const nextGeneration = authGeneration + 1;
+        authGeneration = nextGeneration;
         state.authenticated = false;
         state.setupRequired = false;
-        try { await refreshAuthStatus(); } catch { /* keep the last known auth revision */ }
-        renderAuth();
+        try { await refreshAuthStatus(nextGeneration); } catch { /* keep the last known auth revision */ }
+        if (nextGeneration === authGeneration) renderAuth();
       }
       let message = 'Request failed';
       if (Array.isArray(data)) {
@@ -68,8 +69,9 @@
     return data;
   }
 
-  async function refreshAuthStatus() {
+  async function refreshAuthStatus(expectedGeneration = null) {
     const status = await request('/api/v1/auth/status');
+    if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
     state.setupRequired = Boolean(status.setupRequired);
     state.authRevision = Number(status.authRevision || 0);
     return status;
@@ -183,9 +185,9 @@
         } catch (error) {
           if (generation === authGeneration) {
             if (error.message.startsWith('409:')) {
-              try { await refreshAuthStatus(); } catch { /* keep the last known auth revision */ }
+              try { await refreshAuthStatus(generation); } catch { /* keep the last known auth revision */ }
             }
-            message.replaceChildren(renderError(error.message));
+            if (generation === authGeneration) message.replaceChildren(renderError(error.message));
           }
         } finally {
           authPending = false;
@@ -231,16 +233,19 @@
         shellMessage.replaceChildren();
         try {
           await request('/api/v1/auth/logout', 'POST', {});
-          authGeneration += 1;
-          try { await refreshAuthStatus(); } catch { /* login will refresh the revision on conflict */ }
-          state.authenticated = false;
-          state.setupRequired = false;
-          renderAuth();
         } catch (error) {
           logoutButton.disabled = false;
           shellMessage.replaceChildren(renderError(
             'Sign out failed; your session may still be active. Retry sign out. ' + error.message));
+          return;
         }
+        authGeneration += 1;
+        const generation = authGeneration;
+        try { await refreshAuthStatus(generation); } catch { /* login will refresh the revision on conflict */ }
+        if (generation !== authGeneration) return;
+        state.authenticated = false;
+        state.setupRequired = false;
+        renderAuth();
       },
     }, 'Sign out');
     const content = h('main', { id: 'view' });
@@ -589,14 +594,16 @@
         event.preventDefault();
         const session = formSession;
         const editing = editingId;
+        const submitted = payload();
         message.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
+          if (formSession !== session) return;
           if (editing !== null) {
-            await request('/api/v1/service/' + editing, 'PUT', payload());
+            await request('/api/v1/service/' + editing, 'PUT', submitted);
           } else {
-            await request('/api/v1/service', 'POST', payload());
+            await request('/api/v1/service', 'POST', submitted);
           }
           if (formSession === session) resetForm();
           await refresh();

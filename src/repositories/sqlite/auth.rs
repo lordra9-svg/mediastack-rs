@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 use super::map_sqlx;
 use super::rows::UserRow;
 use crate::repositories::RepositoryError;
-use crate::repositories::auth::{AuthRepository, NewUser, UserRecord};
+use crate::repositories::auth::{AUTH_REVISION_SETTING, AuthRepository, NewUser, UserRecord};
 
 pub struct SqliteAuthRepository {
     pool: SqlitePool,
@@ -113,11 +113,25 @@ impl AuthRepository for SqliteAuthRepository {
         Ok(row.map(UserRecord::from))
     }
 
-    async fn delete_all_sessions(&self) -> Result<(), RepositoryError> {
+    async fn delete_all_sessions_and_set_revision(
+        &self,
+        revision: i64,
+    ) -> Result<(), RepositoryError> {
+        let mut transaction = self.pool.begin().await.map_err(map_sqlx)?;
         sqlx::query("DELETE FROM sessions")
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await
             .map_err(map_sqlx)?;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(AUTH_REVISION_SETTING)
+        .bind(revision.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_sqlx)?;
+        transaction.commit().await.map_err(map_sqlx)?;
 
         Ok(())
     }

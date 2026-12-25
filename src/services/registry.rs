@@ -211,16 +211,38 @@ impl ServiceRegistry {
         &self,
         input: ServiceInput,
     ) -> Result<ServiceTestResult, ServiceError> {
-        let existing = match input.id {
+        let existing_id = input.id;
+        let existing = match existing_id {
             Some(id) => Some(self.get(id).await?),
             None => None,
         };
+        let existing_version = existing.as_ref().map(|service| service.version);
         let key_supplied = input
             .api_key
             .as_deref()
             .map(str::trim)
             .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+        let borrowed_key = existing.is_some() && !key_supplied;
         let resolved = if let Some(existing) = existing {
+            if let Some(expected_version) = input.version {
+                if expected_version <= 0 {
+                    return Err(ServiceError::Validation(vec![ValidationError::new(
+                        "version",
+                        "Version must be positive",
+                    )]));
+                }
+                if expected_version != existing.version {
+                    return Err(ServiceError::Conflict(
+                        "service was changed by another request; reload and test again".to_string(),
+                    ));
+                }
+            }
+            if !existing.enable && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key to test a disabled service",
+                )]));
+            }
             let base_url = match input.base_url {
                 Some(value) => value,
                 None => existing.base_url.clone(),
@@ -277,6 +299,20 @@ impl ServiceRegistry {
                     ));
                 }
             };
+
+        if let (Some(id), Some(version)) = (existing_id, existing_version) {
+            let current = self.get(id).await?;
+            if current.version != version {
+                return Err(ServiceError::Conflict(
+                    "service was changed while waiting to test; reload and try again".to_string(),
+                ));
+            }
+            if borrowed_key && !current.enable {
+                return Err(ServiceError::Conflict(
+                    "service was disabled while waiting to test; reload and try again".to_string(),
+                ));
+            }
+        }
 
         match client::fetch_status(
             &self.client,

@@ -11,12 +11,11 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::OnceCell;
 
 use super::ServiceError;
-use crate::repositories::auth::{AuthRepository, NewUser, UserRecord};
+use crate::repositories::auth::{AUTH_REVISION_SETTING, AuthRepository, NewUser, UserRecord};
 
 const SESSION_DAYS: i64 = 7;
 pub const SESSION_COOKIE: &str = "mediastack_session";
 const API_KEY_SETTING: &str = "auth.api_key";
-const AUTH_REVISION_SETTING: &str = "auth.revision";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,7 +84,7 @@ impl AuthService {
         username: &str,
         password: &str,
         expected_revision: Option<i64>,
-    ) -> Result<(AuthUser, String), ServiceError> {
+    ) -> Result<(AuthUser, String, i64), ServiceError> {
         let _guard = self.auth_lock.lock().await;
 
         if self.repository.count_users().await? > 0 {
@@ -99,9 +98,10 @@ impl AuthService {
         validate_password(password)?;
 
         let user = self.create_user(&username, password).await?;
+        let revision = self.auth_revision().await?;
         let token = self.create_session(user.id).await?;
 
-        Ok((user, token))
+        Ok((user, token, revision))
     }
 
     pub async fn login(
@@ -109,7 +109,7 @@ impl AuthService {
         username: &str,
         password: &str,
         expected_revision: Option<i64>,
-    ) -> Result<(AuthUser, String), ServiceError> {
+    ) -> Result<(AuthUser, String, i64), ServiceError> {
         let user = self
             .repository
             .find_user_by_username(username.trim())
@@ -126,10 +126,11 @@ impl AuthService {
 
         let _guard = self.auth_lock.lock().await;
         self.check_revision(expected_revision).await?;
+        let revision = self.auth_revision().await?;
         let auth_user = AuthUser::from(user.clone());
         let token = self.create_session(user.id).await?;
 
-        Ok((auth_user, token))
+        Ok((auth_user, token, revision))
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Option<AuthUser>, ServiceError> {
@@ -146,26 +147,29 @@ impl AuthService {
         Ok(user.map(AuthUser::from))
     }
 
-    pub async fn logout(&self, token: &str) -> Result<(), ServiceError> {
+    pub async fn logout(&self, token: &str) -> Result<bool, ServiceError> {
         if token.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let _guard = self.auth_lock.lock().await;
         if self.authenticate(token).await?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
-        self.repository.delete_all_sessions().await?;
         let next_revision = self
             .auth_revision()
             .await?
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("auth revision overflowed"))?;
         self.repository
-            .set_setting(AUTH_REVISION_SETTING, &next_revision.to_string())
+            .delete_all_sessions_and_set_revision(next_revision)
             .await?;
 
-        Ok(())
+        Ok(true)
+    }
+
+    pub async fn current_revision(&self) -> Result<i64, ServiceError> {
+        self.auth_revision().await
     }
 
     async fn auth_revision(&self) -> Result<i64, ServiceError> {
