@@ -399,10 +399,14 @@ impl ServiceRegistry {
             });
         }
 
-        let mut collected = Vec::with_capacity(expected);
+        let mut collected: Vec<(usize, LibraryGroup, usize)> = Vec::with_capacity(expected);
         let mut total_items = 0usize;
         let mut groups_truncated = false;
-        let mut total_bytes = library_envelope_bytes().map_err(ServiceError::Internal)?;
+        let mut total_group_bytes = 0usize;
+        let envelope_bytes = library_envelope_bytes(false).map_err(ServiceError::Internal)?;
+        let truncated_envelope_bytes =
+            library_envelope_bytes(true).map_err(ServiceError::Internal)?;
+        let mut total_bytes = envelope_bytes;
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((position, mut group)) => {
@@ -416,9 +420,11 @@ impl ServiceRegistry {
                         separator,
                     ) {
                         Ok(Some(used_bytes)) => {
+                            let group_bytes = used_bytes.saturating_sub(separator);
                             total_items += group.items.len();
+                            total_group_bytes = total_group_bytes.saturating_add(group_bytes);
                             total_bytes = total_bytes.saturating_add(used_bytes);
-                            collected.push((position, group));
+                            collected.push((position, group, group_bytes));
                         }
                         Ok(None) => {
                             groups_truncated = true;
@@ -431,8 +437,10 @@ impl ServiceRegistry {
                                 Ok(metadata) => {
                                     let fallback = metadata.saturating_add(separator);
                                     if fallback <= remaining_bytes {
+                                        total_group_bytes =
+                                            total_group_bytes.saturating_add(metadata);
                                         total_bytes = total_bytes.saturating_add(fallback);
-                                        collected.push((position, group));
+                                        collected.push((position, group, metadata));
                                     } else {
                                         groups_truncated = true;
                                     }
@@ -447,11 +455,19 @@ impl ServiceRegistry {
                 }
             }
         }
-        collected.sort_by_key(|(position, _)| *position);
+        collected.sort_by_key(|(position, _, _)| *position);
+        if groups_truncated {
+            trim_groups_for_truncated_envelope(
+                &mut collected,
+                &mut total_group_bytes,
+                truncated_envelope_bytes,
+                MAX_AGGREGATE_LIBRARY_BYTES,
+            );
+        }
 
         Ok((
             LibraryResponse {
-                groups: collected.into_iter().map(|(_, group)| group).collect(),
+                groups: collected.into_iter().map(|(_, group, _)| group).collect(),
                 groups_truncated,
             },
             admission,
@@ -588,10 +604,6 @@ fn collect_library_items(
     let mut retained_bytes = 2usize;
     let mut truncated = false;
     for resource in resources {
-        if items.len() >= MAX_LIBRARY_ITEMS || retained_bytes >= MAX_LIBRARY_BYTES_PER_SERVICE {
-            truncated = true;
-            break;
-        }
         if let Some(query) = query.as_ref() {
             let Some(title) = raw_library_title(service, &resource) else {
                 continue;
@@ -599,6 +611,10 @@ fn collect_library_items(
             if !title.to_lowercase().contains(query) {
                 continue;
             }
+        }
+        if items.len() >= MAX_LIBRARY_ITEMS || retained_bytes >= MAX_LIBRARY_BYTES_PER_SERVICE {
+            truncated = true;
+            break;
         }
         let item = normalize_library_item(service, resource)?;
         let item_bytes = library_item_bytes(&item)?;
@@ -637,13 +653,31 @@ fn group_metadata_bytes(group: &LibraryGroup, truncated: bool) -> Result<usize, 
         .map_err(|_| "could not serialize library response".to_string())
 }
 
-fn library_envelope_bytes() -> Result<usize, anyhow::Error> {
+fn library_envelope_bytes(truncated: bool) -> Result<usize, anyhow::Error> {
     serde_json::to_vec(&LibraryResponse {
         groups: Vec::new(),
-        groups_truncated: true,
+        groups_truncated: truncated,
     })
     .map(|bytes| bytes.len())
     .map_err(anyhow::Error::new)
+}
+
+fn trim_groups_for_truncated_envelope(
+    collected: &mut Vec<(usize, LibraryGroup, usize)>,
+    total_group_bytes: &mut usize,
+    envelope_bytes: usize,
+    max_bytes: usize,
+) {
+    while !collected.is_empty()
+        && envelope_bytes
+            .saturating_add(*total_group_bytes)
+            .saturating_add(collected.len().saturating_sub(1))
+            > max_bytes
+    {
+        if let Some((_, _, group_bytes)) = collected.pop() {
+            *total_group_bytes = (*total_group_bytes).saturating_sub(group_bytes);
+        }
+    }
 }
 
 fn fit_group_to_budget(
@@ -915,6 +949,15 @@ mod tests {
         let (all, truncated) = collect_library_items(&service, resources, None).unwrap();
         assert_eq!(all.len(), MAX_LIBRARY_ITEMS);
         assert!(truncated);
+
+        let mut matching_cap: Vec<serde_json::Value> = (0..MAX_LIBRARY_ITEMS)
+            .map(|index| serde_json::json!({"id": index + 1, "title": format!("Match {index}")}))
+            .collect();
+        matching_cap.push(serde_json::json!({"id": 9000, "title": "Other"}));
+        let (matched, truncated) =
+            collect_library_items(&service, matching_cap, Some("match")).unwrap();
+        assert_eq!(matched.len(), MAX_LIBRARY_ITEMS);
+        assert!(!truncated);
     }
 
     #[test]
@@ -1040,19 +1083,65 @@ mod tests {
         assert_eq!(cannot_trim.items.len(), 1);
         assert!(!cannot_trim.truncated);
 
-        let envelope = library_envelope_bytes().unwrap();
+        let envelope_false = library_envelope_bytes(false).unwrap();
+        let envelope_true = library_envelope_bytes(true).unwrap();
+        assert!(envelope_true > envelope_false);
         let empty = serde_json::to_vec(&LibraryResponse {
             groups: Vec::new(),
             groups_truncated: false,
         })
         .unwrap();
-        assert!(envelope > empty.len());
-        let mut truncated = LibraryResponse {
+        assert_eq!(envelope_false, empty.len());
+        let truncated = LibraryResponse {
             groups: Vec::new(),
             groups_truncated: true,
         };
-        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), envelope);
-        truncated.groups_truncated = false;
-        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), empty.len());
+        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), envelope_true);
+
+        let make_group = |id: i64| LibraryGroup {
+            service_id: id,
+            service_name: format!("Service {id}"),
+            kind: "radarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: None,
+        };
+        let group_a = make_group(1);
+        let bytes_a = serde_json::to_vec(&group_a).unwrap().len();
+        let group_b = make_group(2);
+        let bytes_b = serde_json::to_vec(&group_b).unwrap().len();
+
+        // One group fits exactly without the groupsTruncated flag.
+        let without_flag = LibraryResponse {
+            groups: vec![group_a.clone()],
+            groups_truncated: false,
+        };
+        assert_eq!(
+            serde_json::to_vec(&without_flag).unwrap().len(),
+            envelope_false + bytes_a
+        );
+
+        // The same group fits exactly when the flag is emitted.
+        let mut exact_with_flag = vec![(0usize, group_a.clone(), bytes_a)];
+        let mut flag_total = bytes_a;
+        trim_groups_for_truncated_envelope(
+            &mut exact_with_flag,
+            &mut flag_total,
+            envelope_true,
+            envelope_true + bytes_a,
+        );
+        assert_eq!(exact_with_flag.len(), 1);
+
+        // Two groups fit without the flag but the second is removed to make room for it.
+        let mut needs_flag = vec![(0usize, group_a, bytes_a), (1usize, group_b, bytes_b)];
+        let mut needs_total = bytes_a + bytes_b;
+        trim_groups_for_truncated_envelope(
+            &mut needs_flag,
+            &mut needs_total,
+            envelope_true,
+            envelope_false + bytes_a + 1 + bytes_b,
+        );
+        assert_eq!(needs_flag.len(), 1);
+        assert_eq!(needs_total, bytes_a);
     }
 }

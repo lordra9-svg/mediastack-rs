@@ -35,31 +35,68 @@ pub struct LibraryQuery {
 const LIBRARY_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const LIBRARY_DELIVERY_CHUNK: usize = 64 * 1024;
 
-struct AdmissionLease {
-    permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+struct DeliveryLease {
+    inner: std::sync::Mutex<DeliveryInner>,
     released: tokio::sync::Notify,
 }
 
-impl AdmissionLease {
-    fn new(permit: tokio::sync::OwnedSemaphorePermit) -> std::sync::Arc<Self> {
+struct DeliveryInner {
+    body: Option<Bytes>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl DeliveryLease {
+    fn new(body: Bytes, permit: tokio::sync::OwnedSemaphorePermit) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            permit: std::sync::Mutex::new(Some(permit)),
+            inner: std::sync::Mutex::new(DeliveryInner {
+                body: Some(body),
+                permit: Some(permit),
+            }),
             released: tokio::sync::Notify::new(),
         })
     }
 
+    fn take_chunk(&self, offset: &mut usize) -> Option<Bytes> {
+        let mut inner = self.inner.lock().ok()?;
+        let (chunk, finished) = {
+            let body = inner.body.as_ref()?;
+            if *offset >= body.len() {
+                return None;
+            }
+            let end = (*offset + LIBRARY_DELIVERY_CHUNK).min(body.len());
+            let chunk = Bytes::copy_from_slice(&body[*offset..end]);
+            *offset = end;
+            (chunk, end == body.len())
+        };
+        if finished {
+            inner.body = None;
+        }
+        Some(chunk)
+    }
+
     fn release(&self) {
-        let permit = self.permit.lock().ok().and_then(|mut guard| guard.take());
-        if permit.is_some() {
-            drop(permit);
+        let (body, permit) = match self.inner.lock() {
+            Ok(mut inner) => (inner.body.take(), inner.permit.take()),
+            Err(_) => return,
+        };
+        let had_resources = body.is_some() || permit.is_some();
+        drop(body);
+        drop(permit);
+        if had_resources {
             self.released.notify_one();
         }
     }
 }
 
-struct AdmissionHandle(std::sync::Arc<AdmissionLease>);
+struct DeliveryHandle(std::sync::Arc<DeliveryLease>);
 
-impl Drop for AdmissionHandle {
+impl DeliveryHandle {
+    fn take_chunk(&self, offset: &mut usize) -> Option<Bytes> {
+        self.0.take_chunk(offset)
+    }
+}
+
+impl Drop for DeliveryHandle {
     fn drop(&mut self) {
         self.0.release();
     }
@@ -67,9 +104,9 @@ impl Drop for AdmissionHandle {
 
 enum LibraryDeliveryState {
     Active {
-        receiver: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+        lease: DeliveryHandle,
+        offset: usize,
         deadline: tokio::time::Instant,
-        _admission: AdmissionHandle,
     },
     Done,
 }
@@ -93,8 +130,8 @@ pub async fn library(
         serde_json::to_vec(&response)
             .map_err(|error| ApiError::from(ServiceError::Internal(anyhow::Error::new(error))))?,
     );
-    let lease = AdmissionLease::new(admission);
     let deadline = tokio::time::Instant::now() + LIBRARY_DELIVERY_TIMEOUT;
+    let lease = DeliveryLease::new(body, admission);
     let timer_lease = lease.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -103,50 +140,34 @@ pub async fn library(
         }
         timer_lease.release();
     });
-    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-    tokio::spawn(async move {
-        let mut offset = 0usize;
-        while offset < body.len() {
-            let end = (offset + LIBRARY_DELIVERY_CHUNK).min(body.len());
-            let chunk = Bytes::copy_from_slice(&body[offset..end]);
-            match tokio::time::timeout_at(deadline, sender.send(Ok(chunk))).await {
-                Ok(Ok(())) => offset = end,
-                Ok(Err(_)) => return,
-                Err(_) => {
-                    let _ = sender.try_send(Err(delivery_timeout_error()));
-                    return;
-                }
-            }
-        }
-    });
     let stream = futures_util::stream::unfold(
         LibraryDeliveryState::Active {
-            receiver,
+            lease: DeliveryHandle(lease),
+            offset: 0,
             deadline,
-            _admission: AdmissionHandle(lease),
         },
         |state| async move {
             match state {
                 LibraryDeliveryState::Done => None,
                 LibraryDeliveryState::Active {
-                    mut receiver,
+                    lease,
+                    mut offset,
                     deadline,
-                    _admission: admission,
-                } => tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => Some((
-                        Err(delivery_timeout_error()),
-                        LibraryDeliveryState::Done,
-                    )),
-                    item = receiver.recv() => item.map(|item| (
-                        item,
-                        LibraryDeliveryState::Active {
-                            receiver,
-                            deadline,
-                            _admission: admission,
-                        },
-                    )),
-                },
+                } => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Some((Err(delivery_timeout_error()), LibraryDeliveryState::Done));
+                    }
+                    lease.take_chunk(&mut offset).map(|chunk| {
+                        (
+                            Ok(chunk),
+                            LibraryDeliveryState::Active {
+                                lease,
+                                offset,
+                                deadline,
+                            },
+                        )
+                    })
+                }
             }
         },
     );
@@ -169,4 +190,37 @@ pub async fn search(
         .await?;
 
     Ok(Json(results))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_lease_releases_body_and_permit_once() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let body = Bytes::from(vec![b'x'; LIBRARY_DELIVERY_CHUNK + 10]);
+        let lease = DeliveryLease::new(body, permit);
+        let mut offset = 0;
+        let first = lease.take_chunk(&mut offset).unwrap();
+        assert_eq!(first.len(), LIBRARY_DELIVERY_CHUNK);
+        assert!(semaphore.clone().try_acquire_owned().is_err());
+        lease.release();
+        assert!(semaphore.clone().try_acquire_owned().is_ok());
+        assert!(lease.inner.lock().unwrap().body.is_none());
+        lease.release();
+        assert!(semaphore.clone().try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn delivery_lease_clears_unread_body_at_release() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let lease = DeliveryLease::new(Bytes::from_static(b"unread"), permit);
+        assert!(lease.inner.lock().unwrap().body.is_some());
+        lease.release();
+        assert!(lease.inner.lock().unwrap().body.is_none());
+        assert!(semaphore.clone().try_acquire_owned().is_ok());
+    }
 }
