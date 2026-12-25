@@ -270,7 +270,7 @@
       onsubmit: (event) => { event.preventDefault(); load(); },
     },
       h('div', { class: 'field' }, h('label', {}, 'Type'), kind),
-      h('div', { class: 'field', style: 'flex:1' }, h('label', {}, 'Title filter'), query),
+      h('div', { class: 'field grow' }, h('label', {}, 'Title filter'), query),
       h('button', { class: 'primary', type: 'submit' }, 'Load')
     );
     content.replaceChildren(sectionHead('Unified library'), form, results);
@@ -279,7 +279,7 @@
 
   function loadSearch(content) {
     const query = h('input', { placeholder: 'Search releases…', value: state.search.query, required: true });
-    const limit = h('input', { type: 'number', min: '1', max: '1000', value: state.search.limit, style: 'width:100px' });
+    const limit = h('input', { class: 'limit-input', type: 'number', min: '1', max: '1000', value: state.search.limit });
     const results = h('div');
     const run = async () => {
       state.search.query = query.value.trim();
@@ -315,7 +315,7 @@
       class: 'toolbar',
       onsubmit: (event) => { event.preventDefault(); run(); },
     },
-      h('div', { class: 'field', style: 'flex:1' }, h('label', {}, 'Release query'), query),
+      h('div', { class: 'field grow' }, h('label', {}, 'Release query'), query),
       h('div', { class: 'field' }, h('label', {}, 'Limit'), limit),
       h('button', { class: 'primary', type: 'submit' }, 'Search')
     );
@@ -474,7 +474,7 @@
       message
     );
 
-    content.replaceChildren(sectionHead('Managed services'), form, h('div', { style: 'height:16px' }), list);
+    content.replaceChildren(sectionHead('Managed services'), form, h('div', { class: 'spacer' }), list);
     refresh();
   }
 

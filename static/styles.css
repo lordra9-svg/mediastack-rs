@@ -58,6 +58,9 @@ a { color: var(--accent); }
 }
 
 .field { display: grid; gap: 6px; margin: 12px 0; }
+.field.grow { flex: 1; }
+.limit-input { width: 100px; }
+.spacer { height: 16px; }
 .field label { color: var(--muted); font-size: 13px; }
 input, select {
   width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line);
