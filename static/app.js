@@ -696,6 +696,7 @@
             onclick: async () => {
               message.replaceChildren();
               try {
+                await requireVersionedMutations();
                 await request('/api/v1/request/' + item.id, 'PUT', {
                   version: item.version,
                   kind: item.kind,
@@ -717,6 +718,7 @@
             if (!confirm('Delete request for ' + item.title + '?')) return;
             message.replaceChildren();
             try {
+              await requireVersionedMutations();
               const suffix = item.version === undefined
                 ? ''
                 : '?version=' + encodeURIComponent(item.version);
@@ -766,6 +768,7 @@
         formMessage.replaceChildren();
         submitButton.disabled = true;
         try {
+          await requireVersionedMutations();
           if (editing !== null) {
             await request('/api/v1/request/' + editing, 'PUT', payload());
           } else {
