@@ -5,13 +5,17 @@ use serde::Serialize;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
-use crate::models::{ManagedService, ServiceStatus, UnifiedSearchResult};
+use crate::models::{
+    LibraryGroup, LibraryItem, ManagedService, ServiceStatus, UnifiedSearchResult,
+};
 use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
 
 const OUTBOUND_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
 const SLOT_WAIT: Duration = Duration::from_secs(30);
 const MAX_AGGREGATE_RESULTS: usize = 2000;
+const MAX_AGGREGATE_LIBRARY_ITEMS: usize = 20_000;
+const LIBRARY_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr"];
 const MASKED_SECRET: &str = "********";
 const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowlarr"];
 
@@ -261,6 +265,151 @@ impl ServiceRegistry {
         Ok(collected.into_iter().map(|(_, status)| status).collect())
     }
 
+    pub async fn library(
+        &self,
+        kind: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<LibraryGroup>, ServiceError> {
+        let mut errors = Vec::new();
+        let kind_filter = match kind.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => match LIBRARY_KINDS
+                .iter()
+                .find(|candidate| candidate.eq_ignore_ascii_case(raw))
+            {
+                Some(canonical) => Some((*canonical).to_string()),
+                None => {
+                    errors.push(
+                        ValidationError::new(
+                            "kind",
+                            format!("Kind must be one of {}", LIBRARY_KINDS.join(", ")),
+                        )
+                        .with_attempted(raw),
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let query = query.map(str::trim).filter(|value| !value.is_empty());
+        if query.is_some_and(|value| value.chars().count() > 200) {
+            errors.push(ValidationError::new(
+                "query",
+                "Search query must be at most 200 characters",
+            ));
+        }
+        if !errors.is_empty() {
+            return Err(ServiceError::Validation(errors));
+        }
+
+        let matching: Vec<ManagedService> = self
+            .repository
+            .list()
+            .await?
+            .into_iter()
+            .filter(|service| {
+                service.enable
+                    && LIBRARY_KINDS.contains(&service.kind.as_str())
+                    && kind_filter
+                        .as_ref()
+                        .is_none_or(|kind| kind == &service.kind)
+            })
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut expected = 0usize;
+        for (position, service) in matching.into_iter().enumerate() {
+            expected += 1;
+            let slots = self.slots.clone();
+            let repository = self.repository.clone();
+            let client = self.client.clone();
+            let query = query.map(str::to_string);
+            tasks.spawn(async move {
+                let result = async {
+                    let _permit = match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return Err("service limiter was closed".to_string()),
+                        Err(_) => return Err("timed out waiting for a service slot".to_string()),
+                    };
+                    match repository.get(service.id).await {
+                        Ok(Some(current))
+                            if current.enable
+                                && LIBRARY_KINDS.contains(&current.kind.as_str())
+                                && current.version == service.version => {}
+                        Ok(_) => {
+                            return Err("service changed before the request was sent".to_string());
+                        }
+                        Err(_) => return Err("could not reload service settings".to_string()),
+                    }
+                    let resources = client::fetch_library(
+                        &client,
+                        &service.base_url,
+                        &service.api_key,
+                        &service.kind,
+                    )
+                    .await?;
+                    let mut items = Vec::with_capacity(resources.len());
+                    for resource in resources {
+                        let item = normalize_library_item(&service, resource)?;
+                        if query.as_ref().is_none_or(|query| {
+                            item.title.to_lowercase().contains(&query.to_lowercase())
+                        }) {
+                            items.push(item);
+                        }
+                    }
+                    Ok(items)
+                }
+                .await;
+
+                let group = match result {
+                    Ok(items) => LibraryGroup {
+                        service_id: service.id,
+                        service_name: service.name,
+                        kind: service.kind,
+                        items,
+                        error: None,
+                    },
+                    Err(error) => LibraryGroup {
+                        service_id: service.id,
+                        service_name: service.name,
+                        kind: service.kind,
+                        items: Vec::new(),
+                        error: Some(error),
+                    },
+                };
+                (position, group)
+            });
+        }
+
+        let mut collected = Vec::with_capacity(expected);
+        let mut total_items = 0usize;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((position, mut group)) => {
+                    let remaining = MAX_AGGREGATE_LIBRARY_ITEMS.saturating_sub(total_items);
+                    if group.items.len() > remaining {
+                        group.items.truncate(remaining);
+                    }
+                    total_items += group.items.len();
+                    collected.push((position, group));
+                    if total_items >= MAX_AGGREGATE_LIBRARY_ITEMS {
+                        tasks.abort_all();
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a library task failed");
+                }
+            }
+        }
+        collected.sort_by_key(|(position, _)| *position);
+
+        Ok(collected.into_iter().map(|(_, group)| group).collect())
+    }
+
     pub async fn search(
         &self,
         query: Option<&str>,
@@ -379,6 +528,48 @@ impl ServiceRegistry {
 
         Ok(results)
     }
+}
+
+fn normalize_library_item(
+    service: &ManagedService,
+    resource: serde_json::Value,
+) -> Result<LibraryItem, String> {
+    let remote_id = resource
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "service returned invalid library response".to_string())?;
+    let title = match service.kind.as_str() {
+        "radarr" | "sonarr" => resource.get("title"),
+        "lidarr" => resource.get("artistName"),
+        "readarr" => resource.get("authorName").or_else(|| resource.get("name")),
+        _ => None,
+    }
+    .and_then(serde_json::Value::as_str)
+    .ok_or_else(|| "service returned invalid library response".to_string())?
+    .to_string();
+    let year = resource
+        .get("year")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
+    let monitored = resource
+        .get("monitored")
+        .and_then(serde_json::Value::as_bool);
+    let path = resource
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(LibraryItem {
+        service_id: service.id,
+        service_name: service.name.clone(),
+        kind: service.kind.clone(),
+        remote_id,
+        title,
+        year,
+        monitored,
+        path,
+        resource,
+    })
 }
 
 async fn load_and_fetch_status(

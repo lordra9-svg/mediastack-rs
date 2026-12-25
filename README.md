@@ -12,6 +12,7 @@ The public API lives under `/api/v1`:
 - Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}`
 - `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint
 - `GET /api/v1/status` aggregates health/version status from enabled services
+- `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
 
 Supported managed service kinds and native status endpoints:
@@ -109,3 +110,4 @@ HTTP (Axum)  ->  services  ->  repository traits  ->  SQLite implementation
 - Outbound status and search calls share bounded concurrency and request timeouts.
 - Search queries enabled `prowlarr` services and wraps results with their service id/name.
 - Partial search results are returned if at least one Prowlarr succeeds; 502 is returned when all fail.
+- Library groups normalize common `id`/title/year/monitored/path fields while retaining the original service resource; groups are bounded to 5,000 items per service and 20,000 items total.

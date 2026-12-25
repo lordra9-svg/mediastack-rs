@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::models::{ServiceStatus, UnifiedSearchResult};
+use crate::models::{LibraryGroup, ServiceStatus, UnifiedSearchResult};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +17,25 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Vec<ServiceSta
     let statuses = state.registry.status().await?;
 
     Ok(Json(statuses))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryQuery {
+    pub kind: Option<String>,
+    pub query: Option<String>,
+}
+
+pub async fn library(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryQuery>,
+) -> Result<Json<Vec<LibraryGroup>>, ApiError> {
+    let groups = state
+        .registry
+        .library(query.kind.as_deref(), query.query.as_deref())
+        .await?;
+
+    Ok(Json(groups))
 }
 
 pub async fn search(

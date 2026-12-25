@@ -31,5 +31,6 @@ pub fn protected_router() -> Router<AppState> {
                 .delete(services::delete),
         )
         .route("/status", get(dashboard::status))
+        .route("/library", get(dashboard::library))
         .route("/search", get(dashboard::search))
 }
