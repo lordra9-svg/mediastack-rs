@@ -44,6 +44,7 @@ struct DeliveryInner {
     body: Option<Bytes>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     released: bool,
+    complete: bool,
 }
 
 enum DeliveryChunk {
@@ -59,6 +60,7 @@ impl DeliveryLease {
                 body: Some(body),
                 permit: Some(permit),
                 released: false,
+                complete: false,
             }),
             released: tokio::sync::Notify::new(),
         })
@@ -69,6 +71,7 @@ impl DeliveryLease {
             return DeliveryChunk::Released;
         };
         let (chunk, finished) = match inner.body.as_ref() {
+            None if inner.complete => return DeliveryChunk::Finished,
             None if inner.released => return DeliveryChunk::Released,
             None => return DeliveryChunk::Finished,
             Some(body) if *offset >= body.len() => return DeliveryChunk::Finished,
@@ -81,8 +84,16 @@ impl DeliveryLease {
         };
         if finished {
             inner.body = None;
+            inner.complete = true;
         }
         DeliveryChunk::Chunk(chunk)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.complete)
+            .unwrap_or(false)
     }
 
     fn release(&self) {
@@ -107,6 +118,10 @@ struct DeliveryHandle(std::sync::Arc<DeliveryLease>);
 impl DeliveryHandle {
     fn take_chunk(&self, offset: &mut usize) -> DeliveryChunk {
         self.0.take_chunk(offset)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.0.is_complete()
     }
 }
 
@@ -168,6 +183,9 @@ pub async fn library(
                     mut offset,
                     deadline,
                 } => {
+                    if lease.is_complete() {
+                        return None;
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Some((Err(delivery_timeout_error()), LibraryDeliveryState::Done));
                     }
@@ -243,6 +261,25 @@ mod tests {
         lease.release();
         assert!(lease.inner.lock().unwrap().body.is_none());
         assert!(matches!(lease.take_chunk(&mut 0), DeliveryChunk::Released));
+        assert!(semaphore.clone().try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn delivery_lease_keeps_completed_body_finished_after_release() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let lease = DeliveryLease::new(Bytes::from_static(b"done"), permit);
+        let mut offset = 0;
+        assert!(matches!(
+            lease.take_chunk(&mut offset),
+            DeliveryChunk::Chunk(_)
+        ));
+        assert!(lease.is_complete());
+        lease.release();
+        assert!(matches!(
+            lease.take_chunk(&mut offset),
+            DeliveryChunk::Finished
+        ));
         assert!(semaphore.clone().try_acquire_owned().is_ok());
     }
 }
