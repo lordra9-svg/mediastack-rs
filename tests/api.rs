@@ -137,27 +137,30 @@ async fn mock_authors(State(expected): State<&'static str>, headers: HeaderMap) 
 #[derive(Clone)]
 struct SlowState {
     expected: &'static str,
-    barrier: std::sync::Arc<tokio::sync::Barrier>,
+    entered: std::sync::Arc<tokio::sync::Barrier>,
+    release: std::sync::Arc<tokio::sync::Barrier>,
 }
 
 async fn mock_slow_movies(State(state): State<SlowState>, headers: HeaderMap) -> Response {
     if header_key(&headers) != Some(state.expected) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    state.barrier.wait().await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    state.entered.wait().await;
+    state.release.wait().await;
     Json(json!([])).into_response()
 }
 
 #[tokio::test]
 async fn library_admission_budget_rejects_concurrent_overload() {
-    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let entered = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let release = std::sync::Arc::new(tokio::sync::Barrier::new(3));
     let mock_url = start_mock(
         Router::new()
             .route("/api/v3/movie", get(mock_slow_movies))
             .with_state(SlowState {
                 expected: "secret",
-                barrier: barrier.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
             }),
     )
     .await;
@@ -202,7 +205,7 @@ async fn library_admission_budget_rejects_concurrent_overload() {
             .unwrap()
         }
     });
-    barrier.wait().await;
+    entered.wait().await;
     let overload = app
         .oneshot(
             authed(Request::builder())
@@ -220,6 +223,7 @@ async fn library_admission_budget_rejects_concurrent_overload() {
             .unwrap()
             .contains("library service is busy")
     );
+    release.wait().await;
     let (first_response, second_response) = tokio::join!(first, second);
     assert_eq!(first_response.unwrap().status(), StatusCode::OK);
     assert_eq!(second_response.unwrap().status(), StatusCode::OK);

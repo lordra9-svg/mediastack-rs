@@ -395,21 +395,31 @@ impl ServiceRegistry {
 
         let mut collected = Vec::with_capacity(expected);
         let mut total_items = 0usize;
-        let mut total_bytes = 0usize;
+        let mut total_bytes = 2usize;
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((position, mut group)) => {
+                    let separator = usize::from(!collected.is_empty());
                     let remaining_items = MAX_AGGREGATE_LIBRARY_ITEMS.saturating_sub(total_items);
                     let remaining_bytes = MAX_AGGREGATE_LIBRARY_BYTES.saturating_sub(total_bytes);
-                    match trim_group_to_budget(&mut group, remaining_items, remaining_bytes) {
+                    match fit_group_to_budget(
+                        &mut group,
+                        remaining_items,
+                        remaining_bytes,
+                        separator,
+                    ) {
                         Ok(used_bytes) => {
                             total_items += group.items.len();
-                            total_bytes += used_bytes;
+                            total_bytes = total_bytes.saturating_add(used_bytes);
                         }
                         Err(error) => {
                             group.items.clear();
                             group.truncated = false;
                             group.error = Some(error);
+                            let fallback = group_metadata_bytes(&group)
+                                .unwrap_or(0)
+                                .saturating_add(separator);
+                            total_bytes = total_bytes.saturating_add(fallback);
                         }
                     }
                     collected.push((position, group));
@@ -554,23 +564,33 @@ fn collect_library_items(
 ) -> Result<(Vec<LibraryItem>, bool), String> {
     let query = query.map(str::to_lowercase);
     let mut items = Vec::new();
-    let mut retained_bytes = 0usize;
+    let mut retained_bytes = 2usize;
     let mut truncated = false;
     for resource in resources {
-        let item = normalize_library_item(service, resource)?;
-        if query
-            .as_ref()
-            .is_none_or(|query| item.title.to_lowercase().contains(query))
-        {
-            let item_bytes = library_item_bytes(&item)?;
-            if items.len() < MAX_LIBRARY_ITEMS
-                && retained_bytes.saturating_add(item_bytes) <= MAX_LIBRARY_BYTES_PER_SERVICE
-            {
-                retained_bytes += item_bytes;
-                items.push(item);
-            } else {
-                truncated = true;
+        if items.len() >= MAX_LIBRARY_ITEMS || retained_bytes >= MAX_LIBRARY_BYTES_PER_SERVICE {
+            truncated = true;
+            break;
+        }
+        if let Some(query) = query.as_ref() {
+            let Some(title) = raw_library_title(service, &resource) else {
+                continue;
+            };
+            if !title.to_lowercase().contains(query) {
+                continue;
             }
+        }
+        let item = normalize_library_item(service, resource)?;
+        let item_bytes = library_item_bytes(&item)?;
+        let framing = usize::from(!items.is_empty());
+        let needed = retained_bytes
+            .saturating_add(framing)
+            .saturating_add(item_bytes);
+        if needed <= MAX_LIBRARY_BYTES_PER_SERVICE {
+            retained_bytes = needed;
+            items.push(item);
+        } else {
+            truncated = true;
+            break;
         }
     }
     Ok((items, truncated))
@@ -582,11 +602,28 @@ fn library_item_bytes(item: &LibraryItem) -> Result<usize, String> {
         .map_err(|_| "could not serialize library response".to_string())
 }
 
-fn trim_group_to_budget(
+fn group_metadata_bytes(group: &LibraryGroup) -> Result<usize, String> {
+    let probe = LibraryGroup {
+        service_id: group.service_id,
+        service_name: group.service_name.clone(),
+        kind: group.kind.clone(),
+        items: Vec::new(),
+        truncated: true,
+        error: group.error.clone(),
+    };
+    serde_json::to_vec(&probe)
+        .map(|bytes| bytes.len())
+        .map_err(|_| "could not serialize library response".to_string())
+}
+
+fn fit_group_to_budget(
     group: &mut LibraryGroup,
     remaining_items: usize,
-    remaining_bytes: usize,
+    remaining_total_bytes: usize,
+    separator: usize,
 ) -> Result<usize, String> {
+    let reserved = group_metadata_bytes(group)?.saturating_add(separator);
+    let item_budget = remaining_total_bytes.saturating_sub(reserved);
     let mut kept_items = 0usize;
     let mut kept_bytes = 0usize;
     for item in &group.items {
@@ -594,17 +631,34 @@ fn trim_group_to_budget(
             break;
         }
         let item_bytes = library_item_bytes(item)?;
-        if kept_bytes.saturating_add(item_bytes) > remaining_bytes {
+        let framing = usize::from(kept_items > 0);
+        let needed = kept_bytes
+            .saturating_add(framing)
+            .saturating_add(item_bytes);
+        if needed > item_budget {
             break;
         }
-        kept_bytes += item_bytes;
+        kept_bytes = needed;
         kept_items += 1;
     }
     if kept_items < group.items.len() {
         group.items.truncate(kept_items);
         group.truncated = true;
     }
-    Ok(kept_bytes)
+    Ok(reserved.saturating_add(kept_bytes))
+}
+
+fn raw_library_title<'a>(
+    service: &ManagedService,
+    resource: &'a serde_json::Value,
+) -> Option<&'a str> {
+    match service.kind.as_str() {
+        "radarr" | "sonarr" => resource.get("title"),
+        "lidarr" => resource.get("artistName"),
+        "readarr" => resource.get("authorName").or_else(|| resource.get("name")),
+        _ => None,
+    }
+    .and_then(serde_json::Value::as_str)
 }
 
 fn normalize_library_item(
@@ -615,15 +669,9 @@ fn normalize_library_item(
         .get("id")
         .and_then(serde_json::Value::as_i64)
         .ok_or_else(|| "service returned invalid library response".to_string())?;
-    let title = match service.kind.as_str() {
-        "radarr" | "sonarr" => resource.get("title"),
-        "lidarr" => resource.get("artistName"),
-        "readarr" => resource.get("authorName").or_else(|| resource.get("name")),
-        _ => None,
-    }
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| "service returned invalid library response".to_string())?
-    .to_string();
+    let title = raw_library_title(service, &resource)
+        .ok_or_else(|| "service returned invalid library response".to_string())?
+        .to_string();
     let year = resource
         .get("year")
         .and_then(serde_json::Value::as_i64)
@@ -813,7 +861,9 @@ mod tests {
         let mut resources: Vec<serde_json::Value> = (0..MAX_LIBRARY_ITEMS)
             .map(|index| serde_json::json!({"id": index + 1, "title": format!("Movie {index}")}))
             .collect();
+        resources.push(serde_json::json!({"title": "Other"}));
         resources.push(serde_json::json!({"id": 6000, "title": "Target Movie"}));
+        resources.push(serde_json::json!({"id": 7000}));
 
         let (filtered, truncated) =
             collect_library_items(&service, resources.clone(), Some("target")).unwrap();
@@ -840,6 +890,19 @@ mod tests {
     }
 
     #[test]
+    fn library_byte_cap_includes_array_framing() {
+        let service = test_service();
+        let base =
+            normalize_library_item(&service, serde_json::json!({"id": 1, "title": "x"})).unwrap();
+        let base_bytes = library_item_bytes(&base).unwrap();
+        let title_len = MAX_LIBRARY_BYTES_PER_SERVICE - base_bytes;
+        let resources = vec![serde_json::json!({"id": 1, "title": "x".repeat(title_len)})];
+        let (items, truncated) = collect_library_items(&service, resources, None).unwrap();
+        assert!(items.is_empty());
+        assert!(truncated);
+    }
+
+    #[test]
     fn aggregate_caps_trim_groups_by_count_and_bytes() {
         let service = test_service();
         let (items, _) = collect_library_items(
@@ -859,7 +922,7 @@ mod tests {
             truncated: false,
             error: None,
         };
-        let used = trim_group_to_budget(&mut group, 1, MAX_AGGREGATE_LIBRARY_BYTES).unwrap();
+        let used = fit_group_to_budget(&mut group, 1, MAX_AGGREGATE_LIBRARY_BYTES, 0).unwrap();
         assert_eq!(group.items.len(), 1);
         assert!(group.truncated);
         assert!(used > 0);
@@ -872,8 +935,8 @@ mod tests {
             truncated: false,
             error: None,
         };
-        let used = trim_group_to_budget(&mut byte_limited, 10, 0).unwrap();
-        assert_eq!(used, 0);
+        let used = fit_group_to_budget(&mut byte_limited, 10, 0, 1).unwrap();
+        assert!(used > 0);
         assert!(byte_limited.items.is_empty());
         assert!(byte_limited.truncated);
 
@@ -885,7 +948,7 @@ mod tests {
             truncated: false,
             error: Some("service returned HTTP 401".to_string()),
         };
-        trim_group_to_budget(&mut empty, 0, 0).unwrap();
+        fit_group_to_budget(&mut empty, 0, 0, 1).unwrap();
         assert!(!empty.truncated);
         assert_eq!(empty.error.as_deref(), Some("service returned HTTP 401"));
     }
