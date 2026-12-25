@@ -279,6 +279,7 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
     let bytes = create.into_body().collect().await.unwrap().to_bytes();
     assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
     let service: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(service["version"], 1);
     assert_eq!(service["name"], "Radarr");
     assert_eq!(service["kind"], "radarr");
     assert_eq!(service["baseUrl"], "http://127.0.0.1:7878");
@@ -321,9 +322,36 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
         .unwrap();
     assert_eq!(rename.status(), StatusCode::ACCEPTED);
     let renamed = response_json(rename).await;
+    assert_eq!(renamed["version"], 2);
     assert_eq!(renamed["name"], "Radarr Main");
     assert_eq!(renamed["priority"], 1);
     assert_eq!(renamed["apiKey"], "********");
+
+    let stale = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"version":1,"name":"Stale","kind":"prowlarr","priority":9}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    let invalid_version = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"version":0,"name":"Invalid"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_version.status(), StatusCode::BAD_REQUEST);
 
     let moved_without_key = app
         .clone()
@@ -365,6 +393,7 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
         .to_bytes();
     assert!(!String::from_utf8_lossy(&bytes).contains("new-secret"));
     let moved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(moved["version"], 3);
     assert_eq!(moved["baseUrl"], "http://127.0.0.1:7879");
     assert_eq!(moved["apiKey"], "********");
 
@@ -874,6 +903,14 @@ async fn ui_assets_are_served_with_security_headers() {
             .to_str()
             .unwrap(),
         "nosniff"
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "max-age=31536000"
     );
     let html = page.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&html).contains("MediaStack"));

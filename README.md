@@ -35,6 +35,16 @@ key again. Outbound requests send `X-Api-Key` (never the key in a URL), disable
 automatic `Referer`, follow only same-origin redirects, enforce timeouts, and
 bound response bodies (1 MiB for status, 8 MiB for search).
 
+## Web panel transport security
+
+Do not enter credentials in the built-in panel over plain HTTP on an untrusted
+network: setup/login passwords, session cookies, and managed-service API keys
+are sent with the request and can be observed in transit. Put MediaStack behind
+an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
+panel over HTTPS. The panel displays a warning when opened over plain HTTP on a
+non-loopback host, and UI responses include a Strict-Transport-Security header
+for HTTPS deployments.
+
 ## Run
 
 ```bash

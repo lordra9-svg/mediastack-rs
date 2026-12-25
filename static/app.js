@@ -9,6 +9,8 @@
     library: { kind: '', query: '' },
     search: { query: '', limit: '50' },
   };
+  let libraryGeneration = 0;
+  let searchGeneration = 0;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -40,6 +42,11 @@
       try { data = JSON.parse(text); } catch { data = text; }
     }
     if (!response.ok) {
+      if (response.status === 401 && !path.startsWith('/api/v1/auth/')) {
+        state.authenticated = false;
+        state.setupRequired = false;
+        renderAuth();
+      }
       let message = 'Request failed';
       if (Array.isArray(data)) {
         message = data.map((item) => {
@@ -79,6 +86,18 @@
     return h('div', { class: 'error', role: 'alert' }, message);
   }
 
+  function isInsecureRemote() {
+    if (window.location.protocol === 'https:') return false;
+    const host = window.location.hostname;
+    return !(host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]');
+  }
+
+  function transportWarning() {
+    if (!isInsecureRemote()) return null;
+    return h('div', { class: 'error', role: 'alert' },
+      'This panel is served over plain HTTP. Sign-in credentials, session cookies, and service API keys can be observed on the network. Use HTTPS before entering credentials.');
+  }
+
   function replace(node) {
     root.replaceChildren(node);
   }
@@ -100,9 +119,14 @@
     const message = h('div');
     const username = h('input', { id: 'auth-username', autocomplete: 'username', required: true });
     const password = h('input', { id: 'auth-password', type: 'password', autocomplete: isSetup ? 'new-password' : 'current-password', required: true });
+    const submitButton = h('button', { class: 'primary', type: 'submit' }, isSetup ? 'Create admin account' : 'Sign in');
+    let authPending = false;
     const form = h('form', {
       onsubmit: async (event) => {
         event.preventDefault();
+        if (authPending) return;
+        authPending = true;
+        submitButton.disabled = true;
         message.replaceChildren();
         try {
           await request(isSetup ? '/api/v1/auth/setup' : '/api/v1/auth/login', 'POST', {
@@ -114,16 +138,20 @@
           renderShell();
         } catch (error) {
           message.replaceChildren(renderError(error.message));
+        } finally {
+          authPending = false;
+          submitButton.disabled = false;
         }
       },
     },
       h('div', { class: 'field' }, h('label', { for: 'auth-username' }, 'Username'), username),
       h('div', { class: 'field' }, h('label', { for: 'auth-password' }, isSetup ? 'Create password' : 'Password'), password),
-      h('button', { class: 'primary', type: 'submit' }, isSetup ? 'Create admin account' : 'Sign in'),
+      submitButton,
       message
     );
 
     replace(h('div', { class: 'app-shell' },
+      transportWarning(),
       h('div', { class: 'panel auth-wrap' },
         h('h1', {}, 'Media', h('span', {}, 'Stack')),
         h('p', { class: 'muted' }, isSetup ? 'First-run setup for your unified Rust *arr control plane.' : 'Sign in to manage your media services.'),
@@ -146,20 +174,33 @@
         onclick: () => { state.view = id; renderShell(); },
       }, label)
     ));
+    const shellMessage = h('div');
+    const logoutButton = h('button', {
+      class: 'ghost', type: 'button',
+      onclick: async () => {
+        logoutButton.disabled = true;
+        shellMessage.replaceChildren();
+        try {
+          await request('/api/v1/auth/logout', 'POST', {});
+          state.authenticated = false;
+          state.setupRequired = false;
+          renderAuth();
+        } catch (error) {
+          logoutButton.disabled = false;
+          shellMessage.replaceChildren(renderError(
+            'Sign out failed; your session may still be active. Retry sign out. ' + error.message));
+        }
+      },
+    }, 'Sign out');
     const content = h('main', { id: 'view' });
     replace(h('div', { class: 'app-shell' },
+      transportWarning(),
       h('header', { class: 'topbar' },
         h('div', { class: 'brand' }, 'Media', h('span', {}, 'Stack')),
         nav,
-        h('button', {
-          class: 'ghost', type: 'button',
-          onclick: async () => {
-            try { await request('/api/v1/auth/logout', 'POST', {}); } catch {}
-            state.authenticated = false;
-            renderAuth();
-          },
-        }, 'Sign out')
+        logoutButton
       ),
+      shellMessage,
       h('section', { class: 'panel' }, content)
     ));
     renderView(content);
@@ -211,13 +252,14 @@
   }
 
   function loadLibrary(content) {
-    const kind = h('select', {}, [
+    const kind = h('select', { id: 'library-kind' }, [
       ['', 'All library types'], ['radarr', 'Movies (Radarr)'], ['sonarr', 'Series (Sonarr)'],
       ['lidarr', 'Music (Lidarr)'], ['readarr', 'Books (Readarr)'],
     ].map(([value, label]) => h('option', { value, selected: state.library.kind === value }, label)));
-    const query = h('input', { placeholder: 'Filter titles…', value: state.library.query });
+    const query = h('input', { id: 'library-query', placeholder: 'Filter titles…', value: state.library.query });
     const results = h('div');
     const load = async () => {
+      const generation = ++libraryGeneration;
       state.library.kind = kind.value;
       state.library.query = query.value;
       results.replaceChildren(h('p', { class: 'muted' }, 'Loading library…'));
@@ -227,6 +269,7 @@
         if (query.value.trim()) params.set('query', query.value.trim());
         const suffix = params.toString() ? '?' + params.toString() : '';
         const payload = await request('/api/v1/library' + suffix);
+        if (generation !== libraryGeneration) return;
         const groups = payload.groups || [];
         if (groups.length === 0) {
           results.replaceChildren(h('div', { class: 'empty' }, payload.groupsTruncated
@@ -262,6 +305,7 @@
         }
         results.replaceChildren(h('div', { class: 'list' }, cards));
       } catch (error) {
+        if (generation !== libraryGeneration) return;
         results.replaceChildren(renderError(error.message));
       }
     };
@@ -269,8 +313,8 @@
       class: 'toolbar',
       onsubmit: (event) => { event.preventDefault(); load(); },
     },
-      h('div', { class: 'field' }, h('label', {}, 'Type'), kind),
-      h('div', { class: 'field grow' }, h('label', {}, 'Title filter'), query),
+      h('div', { class: 'field' }, h('label', { for: 'library-kind' }, 'Type'), kind),
+      h('div', { class: 'field grow' }, h('label', { for: 'library-query' }, 'Title filter'), query),
       h('button', { class: 'primary', type: 'submit' }, 'Load')
     );
     content.replaceChildren(sectionHead('Unified library'), form, results);
@@ -278,16 +322,18 @@
   }
 
   function loadSearch(content) {
-    const query = h('input', { placeholder: 'Search releases…', value: state.search.query, required: true });
-    const limit = h('input', { class: 'limit-input', type: 'number', min: '1', max: '1000', value: state.search.limit });
+    const query = h('input', { id: 'search-query', placeholder: 'Search releases…', value: state.search.query, required: true });
+    const limit = h('input', { id: 'search-limit', class: 'limit-input', type: 'number', min: '1', max: '1000', value: state.search.limit });
     const results = h('div');
     const run = async () => {
+      const generation = ++searchGeneration;
       state.search.query = query.value.trim();
       state.search.limit = limit.value;
       results.replaceChildren(h('p', { class: 'muted' }, 'Searching Prowlarr services…'));
       try {
         const params = new URLSearchParams({ query: query.value.trim(), limit: limit.value || '50' });
         const items = await request('/api/v1/search?' + params.toString());
+        if (generation !== searchGeneration) return;
         if (items.length === 0) {
           results.replaceChildren(h('div', { class: 'empty' }, 'No results.'));
           return;
@@ -308,6 +354,7 @@
           );
         })));
       } catch (error) {
+        if (generation !== searchGeneration) return;
         results.replaceChildren(renderError(error.message));
       }
     };
@@ -315,8 +362,8 @@
       class: 'toolbar',
       onsubmit: (event) => { event.preventDefault(); run(); },
     },
-      h('div', { class: 'field grow' }, h('label', {}, 'Release query'), query),
-      h('div', { class: 'field' }, h('label', {}, 'Limit'), limit),
+      h('div', { class: 'field grow' }, h('label', { for: 'search-query' }, 'Release query'), query),
+      h('div', { class: 'field' }, h('label', { for: 'search-limit' }, 'Limit'), limit),
       h('button', { class: 'primary', type: 'submit' }, 'Search')
     );
     content.replaceChildren(sectionHead('Release search'), form, results);
@@ -326,32 +373,37 @@
   function loadServices(content) {
     const list = h('div');
     const message = h('div');
-    const name = h('input', { placeholder: 'Radarr', required: true });
-    const kind = h('select', {}, [
+    const name = h('input', { id: 'service-name', placeholder: 'Radarr', required: true });
+    const kind = h('select', { id: 'service-kind' }, [
       ['radarr', 'Radarr'], ['sonarr', 'Sonarr'], ['lidarr', 'Lidarr'], ['readarr', 'Readarr'], ['prowlarr', 'Prowlarr'],
     ].map(([value, label]) => h('option', { value }, label)));
-    const baseUrl = h('input', { placeholder: 'http://127.0.0.1:7878', required: true });
-    const apiKey = h('input', { type: 'password', placeholder: 'Service API key', required: true, autocomplete: 'off' });
-    const priority = h('input', { type: 'number', value: '0' });
+    const baseUrl = h('input', { id: 'service-base-url', placeholder: 'http://127.0.0.1:7878', required: true });
+    const apiKey = h('input', { id: 'service-api-key', type: 'password', placeholder: 'Service API key', required: true, autocomplete: 'off' });
+    const priority = h('input', { id: 'service-priority', type: 'number', value: '0' });
     const submitButton = h('button', { class: 'primary', type: 'submit' }, 'Add service');
     const cancelButton = h('button', {
       class: 'ghost', type: 'button', hidden: true,
       onclick: () => resetForm(),
     }, 'Cancel');
     let editingId = null;
+    let editingVersion = null;
+    let formSession = 0;
 
     const payload = () => {
       const data = {
         name: name.value.trim(), kind: kind.value, baseUrl: baseUrl.value.trim(),
         priority: Number(priority.value || 0),
       };
+      if (editingId !== null && editingVersion !== null) data.version = editingVersion;
       const key = apiKey.value.trim();
       if (key) data.apiKey = key;
       return data;
     };
 
     const resetForm = () => {
+      formSession += 1;
       editingId = null;
+      editingVersion = null;
       name.value = '';
       kind.value = 'radarr';
       baseUrl.value = '';
@@ -365,7 +417,9 @@
     };
 
     const startEdit = (service) => {
+      formSession += 1;
       editingId = service.id;
+      editingVersion = service.version;
       name.value = service.name;
       kind.value = service.kind;
       baseUrl.value = service.baseUrl;
@@ -405,7 +459,7 @@
                 class: 'ghost small', type: 'button',
                 onclick: async () => {
                   try {
-                    await request('/api/v1/service/' + service.id, 'PUT', { enable: !service.enable });
+                    await request('/api/v1/service/' + service.id, 'PUT', { enable: !service.enable, version: service.version });
                     await refresh();
                   } catch (error) { message.replaceChildren(renderError(error.message)); }
                 },
@@ -432,24 +486,31 @@
     const form = h('form', {
       onsubmit: async (event) => {
         event.preventDefault();
+        const session = formSession;
+        const editing = editingId;
         message.replaceChildren();
+        submitButton.disabled = true;
         try {
-          if (editingId !== null) {
-            await request('/api/v1/service/' + editingId, 'PUT', payload());
+          if (editing !== null) {
+            await request('/api/v1/service/' + editing, 'PUT', payload());
           } else {
             await request('/api/v1/service', 'POST', payload());
           }
-          resetForm();
+          if (formSession === session) resetForm();
           await refresh();
-        } catch (error) { message.replaceChildren(renderError(error.message)); }
+        } catch (error) {
+          if (formSession === session) message.replaceChildren(renderError(error.message));
+        } finally {
+          submitButton.disabled = false;
+        }
       },
     },
       h('div', { class: 'grid' },
-        h('div', { class: 'field' }, h('label', {}, 'Name'), name),
-        h('div', { class: 'field' }, h('label', {}, 'Kind'), kind),
-        h('div', { class: 'field' }, h('label', {}, 'Base URL'), baseUrl),
-        h('div', { class: 'field' }, h('label', {}, 'API key'), apiKey),
-        h('div', { class: 'field' }, h('label', {}, 'Priority'), priority)
+        h('div', { class: 'field' }, h('label', { for: 'service-name' }, 'Name'), name),
+        h('div', { class: 'field' }, h('label', { for: 'service-kind' }, 'Kind'), kind),
+        h('div', { class: 'field' }, h('label', { for: 'service-base-url' }, 'Base URL'), baseUrl),
+        h('div', { class: 'field' }, h('label', { for: 'service-api-key' }, 'API key'), apiKey),
+        h('div', { class: 'field' }, h('label', { for: 'service-priority' }, 'Priority'), priority)
       ),
       h('div', { class: 'row' },
         submitButton,

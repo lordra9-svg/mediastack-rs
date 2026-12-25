@@ -6,6 +6,7 @@ use crate::services::registry::ServiceInput;
 #[serde(rename_all = "camelCase")]
 pub struct ServiceResourceInput {
     pub id: Option<i64>,
+    pub version: Option<i64>,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub base_url: Option<String>,
@@ -17,6 +18,7 @@ pub struct ServiceResourceInput {
 impl ServiceResourceInput {
     pub fn into_input(self) -> ServiceInput {
         ServiceInput {
+            version: self.version,
             name: self.name,
             kind: self.kind,
             base_url: self.base_url,

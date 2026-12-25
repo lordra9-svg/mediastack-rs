@@ -26,6 +26,7 @@ const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowl
 
 #[derive(Debug, Clone, Default)]
 pub struct ServiceInput {
+    pub version: Option<i64>,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub base_url: Option<String>,
@@ -100,6 +101,19 @@ impl ServiceRegistry {
         input: ServiceInput,
     ) -> Result<ManagedService, ServiceError> {
         let existing = self.get(id).await?;
+        if let Some(expected_version) = input.version {
+            if expected_version <= 0 {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "version",
+                    "Version must be positive",
+                )]));
+            }
+            if expected_version != existing.version {
+                return Err(ServiceError::Conflict(
+                    "service was changed by another request; reload and try again".to_string(),
+                ));
+            }
+        }
         let base_url = match input.base_url {
             Some(value) => value,
             None => existing.base_url.clone(),
@@ -119,6 +133,7 @@ impl ServiceRegistry {
             None => existing.api_key.clone(),
         };
         let resolved = ServiceInput {
+            version: None,
             name: input.name.or(Some(existing.name)),
             kind: input.kind.or(Some(existing.kind)),
             base_url: Some(base_url),
@@ -880,6 +895,7 @@ mod tests {
     #[test]
     fn validates_service_inputs() {
         let valid = validate_create(ServiceInput {
+            version: None,
             name: Some(" Radarr ".to_string()),
             kind: Some("Radarr".to_string()),
             base_url: Some("http://localhost:7878/".to_string()),
@@ -896,6 +912,7 @@ mod tests {
         assert_eq!(valid.priority, 5);
 
         let invalid = validate_create(ServiceInput {
+            version: None,
             name: Some(" ".to_string()),
             kind: Some("unknown".to_string()),
             base_url: Some("http://user:pass@example.test".to_string()),
