@@ -1,0 +1,526 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use super::{ServiceError, ValidationError, now_rfc3339};
+use crate::client::{self, build_http_client};
+use crate::models::{ManagedService, ServiceStatus, UnifiedSearchResult};
+use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
+
+const OUTBOUND_CONCURRENCY: usize = 4;
+const TEST_CONCURRENCY: usize = 2;
+const SLOT_WAIT: Duration = Duration::from_secs(30);
+const MAX_AGGREGATE_RESULTS: usize = 2000;
+const MASKED_SECRET: &str = "********";
+const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowlarr"];
+
+#[derive(Debug, Clone, Default)]
+pub struct ServiceInput {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub enable: Option<bool>,
+    pub priority: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceTestResult {
+    pub valid: bool,
+    pub tested: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration_version: Option<i64>,
+}
+
+pub struct ServiceRegistry {
+    repository: Arc<dyn ServiceRepository>,
+    client: reqwest::Client,
+    slots: Arc<tokio::sync::Semaphore>,
+    test_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl ServiceRegistry {
+    pub fn new(repository: Arc<dyn ServiceRepository>) -> Self {
+        Self {
+            repository,
+            client: build_http_client(),
+            slots: Arc::new(tokio::sync::Semaphore::new(OUTBOUND_CONCURRENCY)),
+            test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
+        }
+    }
+
+    pub fn mask_secret() -> &'static str {
+        MASKED_SECRET
+    }
+
+    pub async fn list(&self) -> Result<Vec<ManagedService>, ServiceError> {
+        Ok(self.repository.list().await?)
+    }
+
+    pub async fn get(&self, id: i64) -> Result<ManagedService, ServiceError> {
+        self.repository
+            .get(id)
+            .await?
+            .ok_or_else(|| ServiceError::NotFound(format!("service {id} was not found")))
+    }
+
+    pub async fn create(&self, input: ServiceInput) -> Result<ManagedService, ServiceError> {
+        let fields = validate_create(input)?;
+        let name = fields.name.clone();
+        match self.repository.create(fields, &now_rfc3339()).await {
+            Ok(service) => Ok(service),
+            Err(RepositoryError::Conflict) => Err(duplicate_name_error(name)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn update(
+        &self,
+        id: i64,
+        input: ServiceInput,
+    ) -> Result<ManagedService, ServiceError> {
+        let existing = self.get(id).await?;
+        let base_url = match input.base_url {
+            Some(value) => value,
+            None => existing.base_url.clone(),
+        };
+        let destination_changed = match client::normalize_base_url(&base_url) {
+            Ok(value) => value != existing.base_url,
+            Err(_) => false,
+        };
+        let key_supplied = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+        let api_key = match input.api_key {
+            Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+            Some(value) => value,
+            None => existing.api_key.clone(),
+        };
+        let resolved = ServiceInput {
+            name: input.name.or(Some(existing.name)),
+            kind: input.kind.or(Some(existing.kind)),
+            base_url: Some(base_url),
+            api_key: Some(api_key),
+            enable: input.enable.or(Some(existing.enable)),
+            priority: input.priority.or(Some(existing.priority)),
+        };
+        let fields = validate_create(resolved)?;
+        if destination_changed && !key_supplied {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "apiKey",
+                "Enter the API key again when changing the base URL",
+            )]));
+        }
+        let name = fields.name.clone();
+        match self
+            .repository
+            .update(id, fields, existing.version, &now_rfc3339())
+            .await
+        {
+            Ok(Some(service)) => Ok(service),
+            Ok(None) => {
+                if self.repository.get(id).await?.is_some() {
+                    Err(ServiceError::Conflict(
+                        "service was changed by another request; reload and try again".to_string(),
+                    ))
+                } else {
+                    Err(ServiceError::NotFound(format!(
+                        "service {id} was not found"
+                    )))
+                }
+            }
+            Err(RepositoryError::Conflict) => Err(duplicate_name_error(name)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn delete(&self, id: i64) -> Result<(), ServiceError> {
+        if self.repository.delete(id).await? {
+            Ok(())
+        } else {
+            Err(ServiceError::NotFound(format!(
+                "service {id} was not found"
+            )))
+        }
+    }
+
+    pub async fn test_config(
+        &self,
+        input: ServiceInput,
+    ) -> Result<ServiceTestResult, ServiceError> {
+        let fields = validate_create(input)?;
+        let service = ManagedService {
+            id: 0,
+            version: 0,
+            name: fields.name,
+            kind: fields.kind,
+            base_url: fields.base_url,
+            api_key: fields.api_key,
+            enable: fields.enable,
+            priority: fields.priority,
+            added: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let _permit =
+            match tokio::time::timeout(SLOT_WAIT, self.test_slots.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return Err(ServiceError::BadGateway(
+                        "service test service is busy; try again".to_string(),
+                    ));
+                }
+            };
+
+        match client::fetch_status(
+            &self.client,
+            &service.base_url,
+            &service.api_key,
+            &service.kind,
+        )
+        .await
+        {
+            Ok(status) => Ok(ServiceTestResult {
+                valid: true,
+                tested: true,
+                message: "Connection successful".to_string(),
+                app_name: Some(status.app_name),
+                version: Some(status.version),
+                migration_version: Some(status.migration_version),
+            }),
+            Err(error) => Err(ServiceError::Validation(vec![ValidationError::new(
+                "baseUrl",
+                format!("Could not connect to service: {error}"),
+            )])),
+        }
+    }
+
+    pub async fn status(&self) -> Result<Vec<ServiceStatus>, ServiceError> {
+        let matching: Vec<ManagedService> = self
+            .repository
+            .list()
+            .await?
+            .into_iter()
+            .filter(|service| service.enable)
+            .collect();
+
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut expected = 0usize;
+        for (position, service) in matching.into_iter().enumerate() {
+            expected += 1;
+            let slots = self.slots.clone();
+            let repository = self.repository.clone();
+            let client = self.client.clone();
+            tasks.spawn(async move {
+                let result = load_and_fetch_status(&slots, &repository, &client, &service).await;
+                let (healthy, status, error) = match result {
+                    Ok(status) => (true, Some(status), None),
+                    Err(error) => (false, None, Some(error)),
+                };
+                (
+                    position,
+                    ServiceStatus {
+                        service_id: service.id,
+                        name: service.name,
+                        kind: service.kind,
+                        healthy,
+                        app_name: status.as_ref().map(|status| status.app_name.clone()),
+                        version: status.as_ref().map(|status| status.version.clone()),
+                        migration_version: status.as_ref().map(|status| status.migration_version),
+                        error,
+                    },
+                )
+            });
+        }
+
+        let mut collected = Vec::with_capacity(expected);
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(value) => collected.push(value),
+                Err(error) => {
+                    tracing::warn!(%error, "a service status task failed");
+                }
+            }
+        }
+        collected.sort_by_key(|(position, _)| *position);
+
+        Ok(collected.into_iter().map(|(_, status)| status).collect())
+    }
+
+    pub async fn search(
+        &self,
+        query: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<UnifiedSearchResult>, ServiceError> {
+        let query = query.unwrap_or_default().trim();
+        let mut errors = Vec::new();
+        if query.is_empty() {
+            errors.push(ValidationError::new("query", "Search query is required"));
+        } else if query.chars().count() > 200 {
+            errors.push(ValidationError::new(
+                "query",
+                "Search query must be at most 200 characters",
+            ));
+        }
+        let limit = limit.unwrap_or(50);
+        if !(1..=1000).contains(&limit) {
+            errors.push(ValidationError::new(
+                "limit",
+                "Limit must be between 1 and 1000",
+            ));
+        }
+        if !errors.is_empty() {
+            return Err(ServiceError::Validation(errors));
+        }
+
+        let matching: Vec<ManagedService> = self
+            .repository
+            .list()
+            .await?
+            .into_iter()
+            .filter(|service| service.enable && service.kind == "prowlarr")
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for service in matching {
+            let slots = self.slots.clone();
+            let repository = self.repository.clone();
+            let client = self.client.clone();
+            let query = query.to_string();
+            tasks.spawn(async move {
+                let result = async {
+                    let _permit = match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return Err("service limiter was closed".to_string()),
+                        Err(_) => return Err("timed out waiting for a service slot".to_string()),
+                    };
+                    match repository.get(service.id).await {
+                        Ok(Some(current))
+                            if current.enable
+                                && current.kind == "prowlarr"
+                                && current.version == service.version => {}
+                        Ok(_) => {
+                            return Err("service changed before the request was sent".to_string());
+                        }
+                        Err(_) => return Err("could not reload service settings".to_string()),
+                    }
+                    client::search_prowlarr(
+                        &client,
+                        &service.base_url,
+                        &service.api_key,
+                        &query,
+                        limit,
+                    )
+                    .await
+                }
+                .await;
+                (service.id, service.name, result)
+            });
+        }
+
+        let mut successes = 0usize;
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((service_id, service_name, Ok(releases))) => {
+                    successes += 1;
+                    for release in releases {
+                        if results.len() >= MAX_AGGREGATE_RESULTS {
+                            tasks.abort_all();
+                            break;
+                        }
+                        results.push(UnifiedSearchResult {
+                            service_id,
+                            service_name: service_name.clone(),
+                            release,
+                        });
+                    }
+                    if results.len() >= MAX_AGGREGATE_RESULTS {
+                        tasks.abort_all();
+                        break;
+                    }
+                }
+                Ok((_, name, Err(error))) => {
+                    tracing::warn!(service = %name, %error, "remote service search failed");
+                    failures.push(format!("{name}: {error}"));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a service search task failed");
+                    failures.push("a service search task failed".to_string());
+                }
+            }
+        }
+
+        if successes == 0 && !failures.is_empty() {
+            return Err(ServiceError::BadGateway(format!(
+                "search failed: {}",
+                failures.join("; ")
+            )));
+        }
+
+        Ok(results)
+    }
+}
+
+async fn load_and_fetch_status(
+    slots: &Arc<tokio::sync::Semaphore>,
+    repository: &Arc<dyn ServiceRepository>,
+    client: &reqwest::Client,
+    service: &ManagedService,
+) -> Result<crate::models::RemoteStatus, String> {
+    let _permit = match tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err("service limiter was closed".to_string()),
+        Err(_) => return Err("timed out waiting for a service slot".to_string()),
+    };
+    match repository.get(service.id).await {
+        Ok(Some(current)) if current.enable && current.version == service.version => {}
+        Ok(_) => return Err("service changed before the request was sent".to_string()),
+        Err(_) => return Err("could not reload service settings".to_string()),
+    }
+    client::fetch_status(client, &service.base_url, &service.api_key, &service.kind).await
+}
+
+fn duplicate_name_error(name: String) -> ServiceError {
+    ServiceError::Validation(vec![
+        ValidationError::new("name", "A service with this name already exists")
+            .with_attempted(name),
+    ])
+}
+
+fn validate_create(input: ServiceInput) -> Result<ServiceFields, ServiceError> {
+    let mut errors = Vec::new();
+    let name = input.name.unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() {
+        errors.push(ValidationError::new("name", "Name is required"));
+    } else if name.chars().count() > 100 {
+        errors.push(ValidationError::new(
+            "name",
+            "Name must be at most 100 characters",
+        ));
+    }
+
+    let raw_kind = input.kind.unwrap_or_default();
+    let kind = SERVICE_KINDS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(raw_kind.trim()))
+        .map(|value| (*value).to_string());
+    if kind.is_none() {
+        errors.push(
+            ValidationError::new(
+                "kind",
+                format!("Kind must be one of {}", SERVICE_KINDS.join(", ")),
+            )
+            .with_attempted(raw_kind.trim()),
+        );
+    }
+
+    let raw_base_url = input.base_url.unwrap_or_default();
+    let base_url = match client::normalize_base_url(&raw_base_url) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            errors.push(
+                ValidationError::new(
+                    "baseUrl",
+                    "BaseUrl must be an http(s) URL without credentials, query or fragment",
+                )
+                .with_attempted(raw_base_url.trim()),
+            );
+            None
+        }
+    };
+
+    let raw_api_key = input.api_key.unwrap_or_default();
+    let api_key = raw_api_key.trim();
+    if api_key.is_empty() {
+        errors.push(ValidationError::new("apiKey", "ApiKey is required"));
+    } else if api_key.len() > 4096 {
+        errors.push(ValidationError::new(
+            "apiKey",
+            "ApiKey must be at most 4096 bytes",
+        ));
+    }
+
+    let priority = input.priority.unwrap_or(0);
+    if !(-10_000..=10_000).contains(&priority) {
+        errors.push(
+            ValidationError::new("priority", "Priority must be between -10000 and 10000")
+                .with_attempted(priority),
+        );
+    }
+
+    if !errors.is_empty() {
+        return Err(ServiceError::Validation(errors));
+    }
+
+    Ok(ServiceFields {
+        name: name.to_string(),
+        kind: kind.unwrap_or_default(),
+        base_url: base_url.unwrap_or_default(),
+        api_key: api_key.to_string(),
+        enable: input.enable.unwrap_or(true),
+        priority,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_service_inputs() {
+        let valid = validate_create(ServiceInput {
+            name: Some(" Radarr ".to_string()),
+            kind: Some("Radarr".to_string()),
+            base_url: Some("http://localhost:7878/".to_string()),
+            api_key: Some(" secret ".to_string()),
+            enable: None,
+            priority: Some(5),
+        })
+        .unwrap();
+        assert_eq!(valid.name, "Radarr");
+        assert_eq!(valid.kind, "radarr");
+        assert_eq!(valid.base_url, "http://localhost:7878");
+        assert_eq!(valid.api_key, "secret");
+        assert!(valid.enable);
+        assert_eq!(valid.priority, 5);
+
+        let invalid = validate_create(ServiceInput {
+            name: Some(" ".to_string()),
+            kind: Some("unknown".to_string()),
+            base_url: Some("http://user:pass@example.test".to_string()),
+            api_key: Some(" ".to_string()),
+            enable: None,
+            priority: Some(20_000),
+        });
+        let Err(ServiceError::Validation(errors)) = invalid else {
+            panic!("expected validation errors");
+        };
+        for property in ["name", "kind", "baseUrl", "apiKey", "priority"] {
+            assert!(
+                errors.iter().any(|error| error.property_name == property),
+                "missing error for {property}"
+            );
+        }
+    }
+}

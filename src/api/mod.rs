@@ -1,0 +1,35 @@
+pub mod auth;
+pub mod dashboard;
+pub mod dto;
+pub mod service_resource;
+pub mod services;
+pub mod system;
+
+use axum::Router;
+use axum::routing::{get, post};
+
+use crate::AppState;
+
+pub fn public_router() -> Router<AppState> {
+    Router::new()
+        .route("/auth/status", get(auth::status))
+        .route("/auth/setup", post(auth::setup))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+}
+
+pub fn protected_router() -> Router<AppState> {
+    Router::new()
+        .route("/auth/me", get(auth::me))
+        .route("/system/status", get(system::status))
+        .route("/service", get(services::list).post(services::create))
+        .route("/service/test", post(services::test_config))
+        .route(
+            "/service/{id}",
+            get(services::get)
+                .put(services::update)
+                .delete(services::delete),
+        )
+        .route("/status", get(dashboard::status))
+        .route("/search", get(dashboard::search))
+}

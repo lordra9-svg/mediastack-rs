@@ -1,0 +1,111 @@
+# mediastack-rs
+
+A unified self-hosted media-stack control plane for the Rust *arr applications
+(`radarr-rs`, `sonarr-rs`, `lidarr-rs`, `readarr-rs`, and `prowlarr-rs`).
+The project is MIT licensed and clean-room.
+
+The public API lives under `/api/v1`:
+
+- `GET /health`
+- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
+- `GET /api/v1/system/status`
+- Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}`
+- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint
+- `GET /api/v1/status` aggregates health/version status from enabled services
+- `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
+
+Supported managed service kinds and native status endpoints:
+
+| Kind | Status endpoint |
+|---|---|
+| `radarr` | `/api/v3/system/status` |
+| `sonarr` | `/api/v3/system/status` |
+| `lidarr` | `/api/v1/system/status` |
+| `readarr` | `/api/v1/system/status` |
+| `prowlarr` | `/api/v1/system/status` |
+
+Native service API keys are masked as `********` in responses. The placeholder
+preserves the stored key on update; changing `baseUrl` requires entering the API
+key again. Outbound requests send `X-Api-Key` (never the key in a URL), disable
+automatic `Referer`, follow only same-origin redirects, enforce timeouts, and
+bound response bodies (1 MiB for status, 8 MiB for search).
+
+## Run
+
+```bash
+cargo run
+```
+
+Defaults:
+
+- Listen: `0.0.0.0:7979`
+- Database: `sqlite://data/mediastack-rs.db?mode=rwc`
+
+Environment:
+
+| Variable | Default |
+|---|---|
+| `MEDIASTACK_RS_HOST` | `0.0.0.0` |
+| `MEDIASTACK_RS_PORT` | `7979` |
+| `MEDIASTACK_RS_DATABASE_URL` | `sqlite://data/mediastack-rs.db?mode=rwc` |
+| `MEDIASTACK_RS_API_KEY` | generated on first use and stored in the database |
+| `MEDIASTACK_RS_SECURE_COOKIES` | `false` (set `true` behind HTTPS) |
+
+## API examples
+
+```bash
+# First-run setup
+curl -X POST http://localhost:7979/api/v1/auth/setup \
+  -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"a-long-password"}'
+
+# Register a remote Rust *arr service
+curl -X POST http://localhost:7979/api/v1/service \
+  -H 'x-api-key: <key>' \
+  -H 'content-type: application/json' \
+  -d '{"name":"Radarr","kind":"radarr","baseUrl":"http://127.0.0.1:7878","apiKey":"<radarr-api-key>"}'
+
+# Aggregate status and search through Prowlarr
+curl -H 'x-api-key: <key>' http://localhost:7979/api/v1/status
+curl -H 'x-api-key: <key>' 'http://localhost:7979/api/v1/search?query=matrix&limit=50'
+```
+
+## Database migrations and rollback
+
+SQLx records applied migrations in `_sqlx_migrations`. Once a migration is
+applied, an older binary that only embeds earlier migrations rejects the
+database at startup under default SQLx validation. Before upgrading, stop the
+server and take a verified backup of the SQLite database. To restore an earlier
+binary, stop the server, restore the verified pre-upgrade backup, and start the
+earlier binary. Because a snapshot can also restore sessions logged out after
+the backup, invalidate sessions before starting the earlier binary if needed,
+for example with `DELETE FROM sessions;`.
+
+## Static musl build
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+MUSL_CC=/path/to/x86_64-linux-musl-gcc ./scripts/build-musl.sh
+```
+
+The result is a static-pie binary at
+`target/x86_64-unknown-linux-musl/release/mediastack-rs`.
+
+## Test
+
+```bash
+cargo test
+```
+
+## Architecture
+
+```text
+HTTP (Axum)  ->  services  ->  repository traits  ->  SQLite implementation
+                      |
+                      +-> bounded outbound HTTP client -> Rust *arr services
+```
+
+- Managed services are stored in SQLite with optimistic versions and masked API keys.
+- Outbound status and search calls share bounded concurrency and request timeouts.
+- Search queries enabled `prowlarr` services and wraps results with their service id/name.
+- Partial search results are returned if at least one Prowlarr succeeds; 502 is returned when all fail.

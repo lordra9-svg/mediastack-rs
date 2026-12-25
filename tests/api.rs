@@ -1,0 +1,715 @@
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use http_body_util::BodyExt;
+use mediastack_rs::bootstrap;
+use mediastack_rs::build_app;
+use mediastack_rs::db;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const API_KEY: &str = "test-api-key";
+
+fn authed(builder: axum::http::request::Builder) -> axum::http::request::Builder {
+    builder.header("x-api-key", API_KEY)
+}
+
+async fn test_app() -> Router {
+    let pool = db::connect_memory().await.expect("in-memory database");
+
+    build_app(bootstrap::sqlite_state(pool, Some(API_KEY.to_string()), false).await)
+}
+
+async fn response_json(response: axum::response::Response) -> Value {
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+
+    serde_json::from_slice(&bytes).expect("json response")
+}
+
+async fn start_mock(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let address = listener.local_addr().expect("mock address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+fn header_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+}
+
+async fn mock_status(State(expected): State<&'static str>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    Json(json!({
+        "appName": "Radarr",
+        "instanceName": "radarr-rs",
+        "version": "0.1.0",
+        "migrationVersion": 3
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct MockSearchQuery {
+    query: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn mock_search(
+    State(expected): State<&'static str>,
+    headers: HeaderMap,
+    Query(query): Query<MockSearchQuery>,
+) -> Response {
+    if header_key(&headers) != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if query.query.as_deref().is_none_or(str::is_empty) || query.limit.is_none() {
+        return (StatusCode::BAD_REQUEST, "invalid query").into_response();
+    }
+    Json(json!([{
+        "guid": "g1",
+        "title": "Matrix",
+        "indexer": "Mock",
+        "size": 123,
+        "downloadUrl": "http://example.test/1"
+    }]))
+    .into_response()
+}
+
+#[tokio::test]
+async fn system_status_matches_mediastack_resource() {
+    let app = test_app().await;
+    let response = app
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/system/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["appName"], "MediaStack");
+    assert_eq!(body["instanceName"], "mediastack-rs");
+    assert_eq!(body["databaseType"], "sqLite");
+    assert_eq!(body["authentication"], "forms");
+    assert_eq!(body["runtimeName"], "rust");
+    assert_eq!(body["migrationVersion"], 2);
+    assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
+}
+
+#[tokio::test]
+async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
+    let app = test_app().await;
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Radarr","kind":"radarr","baseUrl":"http://127.0.0.1:7878/","apiKey":"secret","priority":2}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let location = create
+        .headers()
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bytes = create.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
+    let service: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(service["name"], "Radarr");
+    assert_eq!(service["kind"], "radarr");
+    assert_eq!(service["baseUrl"], "http://127.0.0.1:7878");
+    assert_eq!(service["apiKey"], "********");
+    assert_eq!(service["enable"], true);
+    assert_eq!(service["priority"], 2);
+    let service_id = service["id"].as_i64().unwrap();
+    assert_eq!(location, format!("/api/v1/service/{service_id}"));
+
+    let duplicate = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"radarr","kind":"radarr","baseUrl":"http://127.0.0.1:7878","apiKey":"other"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(duplicate).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "name"
+            && error["errorMessage"] == "A service with this name already exists"
+    }));
+
+    let rename = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Radarr Main","apiKey":"********","priority":1}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename.status(), StatusCode::ACCEPTED);
+    let renamed = response_json(rename).await;
+    assert_eq!(renamed["name"], "Radarr Main");
+    assert_eq!(renamed["priority"], 1);
+    assert_eq!(renamed["apiKey"], "********");
+
+    let moved_without_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"baseUrl":"http://127.0.0.1:7879","apiKey":"********"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved_without_key.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(moved_without_key).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
+
+    let moved_with_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"baseUrl":"http://127.0.0.1:7879","apiKey":"new-secret"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved_with_key.status(), StatusCode::ACCEPTED);
+    let bytes = moved_with_key
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(!String::from_utf8_lossy(&bytes).contains("new-secret"));
+    let moved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(moved["baseUrl"], "http://127.0.0.1:7879");
+    assert_eq!(moved["apiKey"], "********");
+
+    let list = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/service")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(response_json(list).await.as_array().unwrap().len(), 1);
+
+    let delete = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/service/{service_id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::OK);
+
+    let missing = app
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/service/{service_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn service_validation_returns_failure_array() {
+    let app = test_app().await;
+    let response = app
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":" ","kind":"unknown","baseUrl":"http://user:pass@example.test?x=1","apiKey":" ","priority":20000}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(response).await;
+    let errors = errors.as_array().unwrap();
+    for property in ["name", "kind", "baseUrl", "apiKey", "priority"] {
+        assert!(
+            errors.iter().any(|error| {
+                error["propertyName"] == property
+                    && error["errorMessage"].is_string()
+                    && error["severity"] == "error"
+            }),
+            "missing validation error for {property}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_aggregates_healthy_and_unhealthy_services() {
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v3/system/status", get(mock_status))
+            .with_state("secret"),
+    )
+    .await;
+    let app = test_app().await;
+
+    let good_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_create.status(), StatusCode::CREATED);
+    let good_id = response_json(good_create).await["id"].as_i64().unwrap();
+
+    let bad_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr Bad Key","kind":"radarr","baseUrl":"{mock_url}","apiKey":"wrong"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::CREATED);
+    let bad_id = response_json(bad_create).await["id"].as_i64().unwrap();
+
+    let status_response = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_response.status(), StatusCode::OK);
+    let statuses = response_json(status_response).await;
+    let statuses = statuses.as_array().unwrap();
+    assert_eq!(statuses.len(), 2);
+    let good = statuses
+        .iter()
+        .find(|entry| entry["serviceId"] == good_id)
+        .unwrap();
+    assert_eq!(good["healthy"], true);
+    assert_eq!(good["appName"], "Radarr");
+    assert_eq!(good["version"], "0.1.0");
+    assert_eq!(good["migrationVersion"], 3);
+    assert!(good.get("error").is_none());
+    let bad = statuses
+        .iter()
+        .find(|entry| entry["serviceId"] == bad_id)
+        .unwrap();
+    assert_eq!(bad["healthy"], false);
+    assert_eq!(bad["error"], "service returned HTTP 401");
+    assert!(bad.get("appName").is_none());
+
+    let test_ok = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Test","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_ok.status(), StatusCode::OK);
+    let tested = response_json(test_ok).await;
+    assert_eq!(tested["valid"], true);
+    assert_eq!(tested["tested"], true);
+    assert_eq!(tested["appName"], "Radarr");
+    assert_eq!(tested["migrationVersion"], 3);
+
+    let test_bad_key = app
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Test","kind":"radarr","baseUrl":"{mock_url}","apiKey":"wrong"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_bad_key.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(test_bad_key).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "baseUrl"
+            && error["errorMessage"] == "Could not connect to service: service returned HTTP 401"
+    }));
+}
+
+#[tokio::test]
+async fn search_aggregates_prowlarr_results_and_reports_all_failures() {
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v1/search", get(mock_search))
+            .with_state("secret"),
+    )
+    .await;
+    let app = test_app().await;
+
+    let good_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_create.status(), StatusCode::CREATED);
+    let good = response_json(good_create).await;
+    let good_id = good["id"].as_i64().unwrap();
+
+    let bad_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr Bad","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"wrong"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::CREATED);
+    let bad_id = response_json(bad_create).await["id"].as_i64().unwrap();
+
+    let search = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/search?query=Matrix&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.status(), StatusCode::OK);
+    let results = response_json(search).await;
+    let results = results.as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["serviceId"], good_id);
+    assert_eq!(results[0]["serviceName"], "Prowlarr");
+    assert_eq!(results[0]["release"]["title"], "Matrix");
+    assert_eq!(results[0]["release"]["guid"], "g1");
+
+    let missing_query = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/search?limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_query.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(missing_query).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "query" && error["errorMessage"] == "Search query is required"
+    }));
+
+    let invalid_limit = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/search?query=Matrix&limit=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_limit.status(), StatusCode::BAD_REQUEST);
+
+    let disable_good = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{good_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enable":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_good.status(), StatusCode::ACCEPTED);
+
+    let failed_search = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/search?query=Matrix&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_search.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(failed_search).await;
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("search failed"));
+    assert!(!message.contains("secret"));
+    assert!(!message.contains("wrong"));
+
+    let disable_bad = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{bad_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enable":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_bad.status(), StatusCode::ACCEPTED);
+
+    let empty_search = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/search?query=Matrix")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_search.status(), StatusCode::OK);
+    assert!(
+        response_json(empty_search)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn auth_setup_login_and_protected_routes() {
+    let app = test_app().await;
+
+    let status_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_response.status(), StatusCode::OK);
+    assert_eq!(response_json(status_response).await["setupRequired"], true);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/service")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let setup_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_response.status(), StatusCode::CREATED);
+    let cookie = setup_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(response_json(setup_response).await["username"], "admin");
+
+    let me_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_response.status(), StatusCode::OK);
+    assert_eq!(response_json(me_response).await["username"], "admin");
+
+    let service_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/service")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(service_response.status(), StatusCode::OK);
+
+    let repeat_setup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"other","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat_setup.status(), StatusCode::CONFLICT);
+
+    let wrong_login = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"wrong"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_login.status(), StatusCode::UNAUTHORIZED);
+
+    let login_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_response.status(), StatusCode::OK);
+
+    let logout_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+
+    let after_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    let api_key_response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/service")
+                .header("x-api-key", API_KEY)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_response.status(), StatusCode::OK);
+}
