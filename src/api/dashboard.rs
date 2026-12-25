@@ -43,6 +43,13 @@ struct DeliveryLease {
 struct DeliveryInner {
     body: Option<Bytes>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    released: bool,
+}
+
+enum DeliveryChunk {
+    Chunk(Bytes),
+    Finished,
+    Released,
 }
 
 impl DeliveryLease {
@@ -51,32 +58,39 @@ impl DeliveryLease {
             inner: std::sync::Mutex::new(DeliveryInner {
                 body: Some(body),
                 permit: Some(permit),
+                released: false,
             }),
             released: tokio::sync::Notify::new(),
         })
     }
 
-    fn take_chunk(&self, offset: &mut usize) -> Option<Bytes> {
-        let mut inner = self.inner.lock().ok()?;
-        let (chunk, finished) = {
-            let body = inner.body.as_ref()?;
-            if *offset >= body.len() {
-                return None;
+    fn take_chunk(&self, offset: &mut usize) -> DeliveryChunk {
+        let Ok(mut inner) = self.inner.lock() else {
+            return DeliveryChunk::Released;
+        };
+        let (chunk, finished) = match inner.body.as_ref() {
+            None if inner.released => return DeliveryChunk::Released,
+            None => return DeliveryChunk::Finished,
+            Some(body) if *offset >= body.len() => return DeliveryChunk::Finished,
+            Some(body) => {
+                let end = (*offset + LIBRARY_DELIVERY_CHUNK).min(body.len());
+                let chunk = Bytes::copy_from_slice(&body[*offset..end]);
+                *offset = end;
+                (chunk, end == body.len())
             }
-            let end = (*offset + LIBRARY_DELIVERY_CHUNK).min(body.len());
-            let chunk = Bytes::copy_from_slice(&body[*offset..end]);
-            *offset = end;
-            (chunk, end == body.len())
         };
         if finished {
             inner.body = None;
         }
-        Some(chunk)
+        DeliveryChunk::Chunk(chunk)
     }
 
     fn release(&self) {
         let (body, permit) = match self.inner.lock() {
-            Ok(mut inner) => (inner.body.take(), inner.permit.take()),
+            Ok(mut inner) => {
+                inner.released = true;
+                (inner.body.take(), inner.permit.take())
+            }
             Err(_) => return,
         };
         let had_resources = body.is_some() || permit.is_some();
@@ -91,7 +105,7 @@ impl DeliveryLease {
 struct DeliveryHandle(std::sync::Arc<DeliveryLease>);
 
 impl DeliveryHandle {
-    fn take_chunk(&self, offset: &mut usize) -> Option<Bytes> {
+    fn take_chunk(&self, offset: &mut usize) -> DeliveryChunk {
         self.0.take_chunk(offset)
     }
 }
@@ -157,16 +171,20 @@ pub async fn library(
                     if tokio::time::Instant::now() >= deadline {
                         return Some((Err(delivery_timeout_error()), LibraryDeliveryState::Done));
                     }
-                    lease.take_chunk(&mut offset).map(|chunk| {
-                        (
+                    match lease.take_chunk(&mut offset) {
+                        DeliveryChunk::Chunk(chunk) => Some((
                             Ok(chunk),
                             LibraryDeliveryState::Active {
                                 lease,
                                 offset,
                                 deadline,
                             },
-                        )
-                    })
+                        )),
+                        DeliveryChunk::Finished => None,
+                        DeliveryChunk::Released => {
+                            Some((Err(delivery_timeout_error()), LibraryDeliveryState::Done))
+                        }
+                    }
                 }
             }
         },
@@ -203,7 +221,10 @@ mod tests {
         let body = Bytes::from(vec![b'x'; LIBRARY_DELIVERY_CHUNK + 10]);
         let lease = DeliveryLease::new(body, permit);
         let mut offset = 0;
-        let first = lease.take_chunk(&mut offset).unwrap();
+        let first = match lease.take_chunk(&mut offset) {
+            DeliveryChunk::Chunk(chunk) => chunk,
+            _ => panic!("expected chunk"),
+        };
         assert_eq!(first.len(), LIBRARY_DELIVERY_CHUNK);
         assert!(semaphore.clone().try_acquire_owned().is_err());
         lease.release();
@@ -221,6 +242,7 @@ mod tests {
         assert!(lease.inner.lock().unwrap().body.is_some());
         lease.release();
         assert!(lease.inner.lock().unwrap().body.is_none());
+        assert!(matches!(lease.take_chunk(&mut 0), DeliveryChunk::Released));
         assert!(semaphore.clone().try_acquire_owned().is_ok());
     }
 }
