@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod dashboard;
 pub mod dto;
+pub mod requests;
 pub mod service_resource;
 pub mod services;
 pub mod system;
@@ -25,6 +26,13 @@ pub fn protected_router() -> Router<AppState> {
         .route("/system/status", get(system::status))
         .route("/service", get(services::list).post(services::create))
         .route("/service/test", post(services::test_config))
+        .route("/request", get(requests::list).post(requests::create))
+        .route(
+            "/request/{id}",
+            get(requests::get)
+                .put(requests::update)
+                .delete(requests::delete),
+        )
         .route(
             "/service/{id}",
             get(services::get)

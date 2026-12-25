@@ -19,6 +19,23 @@ pub struct ManagedService {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct MediaRequest {
+    pub id: i64,
+    pub version: i64,
+    pub kind: String,
+    pub title: String,
+    pub year: Option<i32>,
+    pub service_id: Option<i64>,
+    pub remote_id: Option<i64>,
+    pub status: String,
+    pub note: Option<String>,
+    pub added: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteStatus {
     pub app_name: String,
     pub instance_name: String,

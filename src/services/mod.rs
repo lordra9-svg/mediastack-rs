@@ -1,8 +1,10 @@
 pub mod auth;
 pub mod registry;
+pub mod requests;
 
 pub use auth::{AuthService, AuthStatus, AuthUser};
 pub use registry::ServiceRegistry;
+pub use requests::{RequestInput, RequestService};
 
 use serde::Serialize;
 use time::OffsetDateTime;
