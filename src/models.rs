@@ -37,7 +37,6 @@ pub struct LibraryItem {
     pub year: Option<i32>,
     pub monitored: Option<bool>,
     pub path: Option<String>,
-    pub resource: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]

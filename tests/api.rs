@@ -134,6 +134,97 @@ async fn mock_authors(State(expected): State<&'static str>, headers: HeaderMap) 
     .into_response()
 }
 
+#[derive(Clone)]
+struct SlowState {
+    expected: &'static str,
+    barrier: std::sync::Arc<tokio::sync::Barrier>,
+}
+
+async fn mock_slow_movies(State(state): State<SlowState>, headers: HeaderMap) -> Response {
+    if header_key(&headers) != Some(state.expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    state.barrier.wait().await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Json(json!([])).into_response()
+}
+
+#[tokio::test]
+async fn library_admission_budget_rejects_concurrent_overload() {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v3/movie", get(mock_slow_movies))
+            .with_state(SlowState {
+                expected: "secret",
+                barrier: barrier.clone(),
+            }),
+    )
+    .await;
+    let app = test_app().await;
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+
+    let first = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::builder())
+                    .uri("/api/v1/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    let second = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::builder())
+                    .uri("/api/v1/library")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    barrier.wait().await;
+    let overload = app
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/library")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overload.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = response_json(overload).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("library service is busy")
+    );
+    let (first_response, second_response) = tokio::join!(first, second);
+    assert_eq!(first_response.unwrap().status(), StatusCode::OK);
+    assert_eq!(second_response.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn system_status_matches_mediastack_resource() {
     let app = test_app().await;
@@ -657,7 +748,7 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
     assert_eq!(radarr["items"][0]["year"], 1999);
     assert_eq!(radarr["items"][0]["monitored"], true);
     assert_eq!(radarr["items"][0]["path"], "/movies/The Matrix");
-    assert_eq!(radarr["items"][0]["resource"]["title"], "The Matrix");
+    assert!(radarr["items"][0].get("resource").is_none());
     assert!(radarr.get("error").is_none());
     assert!(radarr.get("truncated").is_none());
 

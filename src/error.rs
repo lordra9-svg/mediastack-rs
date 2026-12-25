@@ -20,6 +20,8 @@ pub enum ApiError {
     NotImplemented(String),
     #[error("bad gateway: {0}")]
     BadGateway(String),
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     #[error(transparent)]
@@ -35,6 +37,7 @@ impl From<ServiceError> for ApiError {
             ServiceError::Conflict(message) => Self::Conflict(message),
             ServiceError::NotImplemented(message) => Self::NotImplemented(message),
             ServiceError::BadGateway(message) => Self::BadGateway(message),
+            ServiceError::TooManyRequests(message) => Self::TooManyRequests(message),
             ServiceError::Unauthorized(message) => Self::Unauthorized(message),
             ServiceError::Internal(error) => Self::Internal(error),
         }
@@ -54,6 +57,7 @@ impl IntoResponse for ApiError {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

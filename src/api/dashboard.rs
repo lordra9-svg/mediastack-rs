@@ -1,10 +1,13 @@
 use axum::Json;
 use axum::extract::{Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::models::{LibraryGroup, ServiceStatus, UnifiedSearchResult};
+use crate::models::{ServiceStatus, UnifiedSearchResult};
+use crate::services::ServiceError;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,13 +32,20 @@ pub struct LibraryQuery {
 pub async fn library(
     State(state): State<AppState>,
     Query(query): Query<LibraryQuery>,
-) -> Result<Json<Vec<LibraryGroup>>, ApiError> {
-    let groups = state
+) -> Result<Response, ApiError> {
+    let (groups, _admission) = state
         .registry
         .library(query.kind.as_deref(), query.query.as_deref())
         .await?;
+    let body = serde_json::to_vec(&groups)
+        .map_err(|error| ApiError::from(ServiceError::Internal(anyhow::Error::new(error))))?;
 
-    Ok(Json(groups))
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
 }
 
 pub async fn search(

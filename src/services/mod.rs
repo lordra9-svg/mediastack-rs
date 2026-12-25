@@ -50,6 +50,8 @@ pub enum ServiceError {
     NotImplemented(String),
     #[error("bad gateway: {0}")]
     BadGateway(String),
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     #[error(transparent)]
