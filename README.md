@@ -4,6 +4,10 @@ A unified self-hosted media-stack control plane for the Rust *arr applications
 (`radarr-rs`, `sonarr-rs`, `lidarr-rs`, `readarr-rs`, and `prowlarr-rs`).
 The project is MIT licensed and clean-room.
 
+A built-in web control panel is served at `/` (static HTML/CSS/JS with a strict
+self-only Content-Security-Policy). It supports setup/login, service health,
+unified library browsing, release search, and service management.
+
 The public API lives under `/api/v1`:
 
 - `GET /health`
