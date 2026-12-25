@@ -11,6 +11,7 @@
   };
   let libraryGeneration = 0;
   let searchGeneration = 0;
+  let authGeneration = 0;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -30,6 +31,7 @@
   }
 
   async function request(path, method = 'GET', body = null) {
+    const generation = authGeneration;
     const options = { method, credentials: 'same-origin', headers: {} };
     if (body !== null) {
       options.headers['content-type'] = 'application/json';
@@ -42,7 +44,8 @@
       try { data = JSON.parse(text); } catch { data = text; }
     }
     if (!response.ok) {
-      if (response.status === 401 && !path.startsWith('/api/v1/auth/')) {
+      if (response.status === 401 && !path.startsWith('/api/v1/auth/') && generation === authGeneration) {
+        authGeneration += 1;
         state.authenticated = false;
         state.setupRequired = false;
         renderAuth();
@@ -102,11 +105,27 @@
     root.replaceChildren(node);
   }
 
+  function renderInsecureTransport() {
+    replace(h('div', { class: 'app-shell' },
+      transportWarning(),
+      h('div', { class: 'panel auth-wrap' },
+        h('h1', {}, 'Media', h('span', {}, 'Stack')),
+        h('p', { class: 'muted' }, 'The panel is disabled over plain HTTP on a non-loopback host to protect credentials and sessions. Open MediaStack over HTTPS or from localhost.'),
+        h('button', { class: 'primary', type: 'button', onclick: () => window.location.reload() }, 'Retry')
+      )
+    ));
+  }
+
   async function boot() {
+    if (isInsecureRemote()) {
+      renderInsecureTransport();
+      return;
+    }
     try {
       const status = await request('/api/v1/auth/status');
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
+      authGeneration += 1;
       if (!state.authenticated) renderAuth();
       else renderShell();
     } catch (error) {
@@ -116,14 +135,7 @@
 
   function renderAuth() {
     if (isInsecureRemote()) {
-      replace(h('div', { class: 'app-shell' },
-        transportWarning(),
-        h('div', { class: 'panel auth-wrap' },
-          h('h1', {}, 'Media', h('span', {}, 'Stack')),
-          h('p', { class: 'muted' }, 'Sign-in is disabled over plain HTTP on a non-loopback host. Open MediaStack over HTTPS or from localhost.'),
-          h('button', { class: 'primary', type: 'button', onclick: () => window.location.reload() }, 'Retry')
-        )
-      ));
+      renderInsecureTransport();
       return;
     }
     const isSetup = state.setupRequired;
@@ -144,6 +156,7 @@
             username: username.value,
             password: password.value,
           });
+          authGeneration += 1;
           state.authenticated = true;
           state.setupRequired = false;
           renderShell();
@@ -193,6 +206,7 @@
         shellMessage.replaceChildren();
         try {
           await request('/api/v1/auth/logout', 'POST', {});
+          authGeneration += 1;
           state.authenticated = false;
           state.setupRequired = false;
           renderAuth();
@@ -488,7 +502,10 @@
                 onclick: async () => {
                   if (!confirm('Delete ' + service.name + '?')) return;
                   try {
-                    await request('/api/v1/service/' + service.id, 'DELETE');
+                    const suffix = service.version === undefined
+                      ? ''
+                      : '?version=' + encodeURIComponent(service.version);
+                    await request('/api/v1/service/' + service.id + suffix, 'DELETE');
                     if (editingId === service.id) resetForm();
                     await refresh();
                   } catch (error) { message.replaceChildren(renderError(error.message)); }
@@ -501,6 +518,37 @@
         list.replaceChildren(renderError(error.message));
       }
     };
+
+    const testButton = h('button', {
+      class: 'ghost', type: 'button',
+      onclick: async () => {
+        message.replaceChildren();
+        const data = payload();
+        if (!data.apiKey) {
+          message.replaceChildren(renderError('Enter the API key to test the connection.'));
+          return;
+        }
+        const session = formSession;
+        const submitted = JSON.stringify(data);
+        testButton.disabled = true;
+        try {
+          const result = await request('/api/v1/service/test', 'POST', data);
+          if (formSession !== session || JSON.stringify(payload()) !== submitted) return;
+          message.replaceChildren(h('div', { class: 'success' },
+            'Connection successful' + (result.appName ? ': ' + result.appName : '') + (result.version ? ' ' + result.version : '')));
+        } catch (error) {
+          if (formSession !== session || JSON.stringify(payload()) !== submitted) return;
+          message.replaceChildren(renderError(error.message));
+        } finally {
+          testButton.disabled = false;
+        }
+      },
+    }, 'Test connection');
+
+    for (const control of [name, kind, baseUrl, apiKey, priority]) {
+      control.addEventListener('input', () => message.replaceChildren());
+      control.addEventListener('change', () => message.replaceChildren());
+    }
 
     const form = h('form', {
       onsubmit: async (event) => {
@@ -534,22 +582,7 @@
       h('div', { class: 'row' },
         submitButton,
         cancelButton,
-        h('button', {
-          class: 'ghost', type: 'button',
-          onclick: async () => {
-            message.replaceChildren();
-            const data = payload();
-            if (!data.apiKey) {
-              message.replaceChildren(renderError('Enter the API key to test the connection.'));
-              return;
-            }
-            try {
-              const result = await request('/api/v1/service/test', 'POST', data);
-              message.replaceChildren(h('div', { class: 'success' },
-                'Connection successful' + (result.appName ? ': ' + result.appName : '') + (result.version ? ' ' + result.version : '')));
-            } catch (error) { message.replaceChildren(renderError(error.message)); }
-          },
-        }, 'Test connection')
+        testButton
       ),
       message
     );

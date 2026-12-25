@@ -13,7 +13,7 @@ The public API lives under `/api/v1`:
 - `GET /health`
 - First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
 - `GET /api/v1/system/status`
-- Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}`
+- Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}` (`DELETE` accepts an optional optimistic `version` query parameter)
 - `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
@@ -41,10 +41,12 @@ Do not enter credentials in the built-in panel over plain HTTP on an untrusted
 network: setup/login passwords, session cookies, and managed-service API keys
 are sent with the request and can be observed in transit. Put MediaStack behind
 an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
-panel over HTTPS. The panel disables sign-in and service management and shows a
-warning when opened over plain HTTP on a non-loopback host; localhost HTTP
-remains available for local development. UI responses include a
-Strict-Transport-Security header for HTTPS deployments.
+panel over HTTPS. The panel refuses to load over plain HTTP on a non-loopback
+host and makes no API requests there; localhost HTTP remains available for local
+development. A browser may still attach an existing session cookie to the
+initial page request over plain HTTP, so use HTTPS with
+`MEDIASTACK_RS_SECURE_COOKIES=true` and revoke existing sessions if a cookie may
+have been sent over plain HTTP.
 
 ## Run
 
@@ -95,7 +97,10 @@ server and take a verified backup of the SQLite database. To restore an earlier
 binary, stop the server, restore the verified pre-upgrade backup, and start the
 earlier binary. Because a snapshot can also restore sessions logged out after
 the backup, invalidate sessions before starting the earlier binary if needed,
-for example with `DELETE FROM sessions;`.
+for example with `DELETE FROM sessions;`. Before rolling back to a binary that
+predates optimistic version checks, drain open browser panels and revoke their
+sessions: older binaries ignore submitted `version` fields and can accept stale
+form writes over newer changes.
 
 ## Static musl build
 

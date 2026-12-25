@@ -410,12 +410,40 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
     assert_eq!(list.status(), StatusCode::OK);
     assert_eq!(response_json(list).await.as_array().unwrap().len(), 1);
 
+    let stale_delete = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=2"
+            )))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_delete.status(), StatusCode::CONFLICT);
+
+    let invalid_delete_version = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=0"
+            )))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_delete_version.status(), StatusCode::BAD_REQUEST);
+
     let delete = app
         .clone()
         .oneshot(
-            authed(Request::delete(format!("/api/v1/service/{service_id}")))
-                .body(Body::empty())
-                .unwrap(),
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=3"
+            )))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -903,14 +931,6 @@ async fn ui_assets_are_served_with_security_headers() {
             .to_str()
             .unwrap(),
         "nosniff"
-    );
-    assert_eq!(
-        page.headers()
-            .get(header::STRICT_TRANSPORT_SECURITY)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "max-age=31536000"
     );
     let html = page.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&html).contains("MediaStack"));
