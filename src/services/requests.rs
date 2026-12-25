@@ -210,3 +210,62 @@ fn validate_input(
         note,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input() -> RequestInput {
+        RequestInput {
+            kind: Some("radarr".to_string()),
+            title: Some("The Matrix".to_string()),
+            ..RequestInput::default()
+        }
+    }
+
+    #[test]
+    fn validates_boundaries_and_defaults() {
+        let fields = validate_input(base_input(), None).unwrap();
+        assert_eq!(fields.kind, "radarr");
+        assert_eq!(fields.title, "The Matrix");
+        assert_eq!(fields.status, "wanted");
+        assert!(fields.note.is_none());
+
+        let mut max_year = base_input();
+        max_year.year = Some(MAX_YEAR);
+        assert_eq!(validate_input(max_year, None).unwrap().year, Some(MAX_YEAR));
+
+        let mut too_old = base_input();
+        too_old.year = Some(MIN_YEAR - 1);
+        assert!(validate_input(too_old, None).is_err());
+
+        let mut max_title = base_input();
+        max_title.title = Some("x".repeat(MAX_TITLE_CHARS));
+        assert!(validate_input(max_title, None).is_ok());
+
+        let mut long_title = base_input();
+        long_title.title = Some("x".repeat(MAX_TITLE_CHARS + 1));
+        assert!(validate_input(long_title, None).is_err());
+
+        let mut max_note = base_input();
+        max_note.note = Some("n".repeat(MAX_NOTE_CHARS));
+        assert!(validate_input(max_note, None).unwrap().note.is_some());
+
+        let mut long_note = base_input();
+        long_note.note = Some("n".repeat(MAX_NOTE_CHARS + 1));
+        assert!(validate_input(long_note, None).is_err());
+
+        let mut zero_service = base_input();
+        zero_service.service_id = Some(0);
+        assert!(validate_input(zero_service, None).is_err());
+    }
+
+    #[test]
+    fn preserves_existing_status_when_update_omits_it() {
+        let mut input = base_input();
+        input.title = Some("  Updated  ".to_string());
+        let fields = validate_input(input, Some("available".to_string())).unwrap();
+        assert_eq!(fields.status, "available");
+        assert_eq!(fields.title, "Updated");
+    }
+}
