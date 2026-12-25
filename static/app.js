@@ -765,14 +765,16 @@
         event.preventDefault();
         const session = formSession;
         const editing = editingId;
+        const submitted = payload();
         formMessage.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
+          if (formSession !== session) return;
           if (editing !== null) {
-            await request('/api/v1/request/' + editing, 'PUT', payload());
+            await request('/api/v1/request/' + editing, 'PUT', submitted);
           } else {
-            await request('/api/v1/request', 'POST', payload());
+            await request('/api/v1/request', 'POST', submitted);
           }
           if (formSession === session) resetForm();
           await refresh();
