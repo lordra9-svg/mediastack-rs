@@ -52,6 +52,14 @@ pub struct LibraryGroup {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryResponse {
+    pub groups: Vec<LibraryGroup>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub groups_truncated: bool,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }

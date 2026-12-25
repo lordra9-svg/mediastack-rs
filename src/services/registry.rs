@@ -6,7 +6,7 @@ use serde::Serialize;
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
 use crate::models::{
-    LibraryGroup, LibraryItem, ManagedService, ServiceStatus, UnifiedSearchResult,
+    LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ServiceStatus, UnifiedSearchResult,
 };
 use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
 
@@ -278,7 +278,7 @@ impl ServiceRegistry {
         &self,
         kind: Option<&str>,
         query: Option<&str>,
-    ) -> Result<(Vec<LibraryGroup>, tokio::sync::OwnedSemaphorePermit), ServiceError> {
+    ) -> Result<(LibraryResponse, tokio::sync::OwnedSemaphorePermit), ServiceError> {
         let admission = self
             .library_requests
             .clone()
@@ -331,7 +331,13 @@ impl ServiceRegistry {
             })
             .collect();
         if matching.is_empty() {
-            return Ok((Vec::new(), admission));
+            return Ok((
+                LibraryResponse {
+                    groups: Vec::new(),
+                    groups_truncated: false,
+                },
+                admission,
+            ));
         }
 
         let mut tasks = tokio::task::JoinSet::new();
@@ -395,7 +401,8 @@ impl ServiceRegistry {
 
         let mut collected = Vec::with_capacity(expected);
         let mut total_items = 0usize;
-        let mut total_bytes = 2usize;
+        let mut groups_truncated = false;
+        let mut total_bytes = library_envelope_bytes().map_err(ServiceError::Internal)?;
         while let Some(joined) = tasks.join_next().await {
             match joined {
                 Ok((position, mut group)) => {
@@ -408,21 +415,32 @@ impl ServiceRegistry {
                         remaining_bytes,
                         separator,
                     ) {
-                        Ok(used_bytes) => {
+                        Ok(Some(used_bytes)) => {
                             total_items += group.items.len();
                             total_bytes = total_bytes.saturating_add(used_bytes);
+                            collected.push((position, group));
+                        }
+                        Ok(None) => {
+                            groups_truncated = true;
                         }
                         Err(error) => {
                             group.items.clear();
                             group.truncated = false;
                             group.error = Some(error);
-                            let fallback = group_metadata_bytes(&group)
-                                .unwrap_or(0)
-                                .saturating_add(separator);
-                            total_bytes = total_bytes.saturating_add(fallback);
+                            match group_metadata_bytes(&group) {
+                                Ok(metadata) => {
+                                    let fallback = metadata.saturating_add(separator);
+                                    if fallback <= remaining_bytes {
+                                        total_bytes = total_bytes.saturating_add(fallback);
+                                        collected.push((position, group));
+                                    } else {
+                                        groups_truncated = true;
+                                    }
+                                }
+                                Err(_) => groups_truncated = true,
+                            }
                         }
                     }
-                    collected.push((position, group));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "a library task failed");
@@ -432,7 +450,10 @@ impl ServiceRegistry {
         collected.sort_by_key(|(position, _)| *position);
 
         Ok((
-            collected.into_iter().map(|(_, group)| group).collect(),
+            LibraryResponse {
+                groups: collected.into_iter().map(|(_, group)| group).collect(),
+                groups_truncated,
+            },
             admission,
         ))
     }
@@ -616,14 +637,26 @@ fn group_metadata_bytes(group: &LibraryGroup) -> Result<usize, String> {
         .map_err(|_| "could not serialize library response".to_string())
 }
 
+fn library_envelope_bytes() -> Result<usize, anyhow::Error> {
+    serde_json::to_vec(&LibraryResponse {
+        groups: Vec::new(),
+        groups_truncated: true,
+    })
+    .map(|bytes| bytes.len())
+    .map_err(anyhow::Error::new)
+}
+
 fn fit_group_to_budget(
     group: &mut LibraryGroup,
     remaining_items: usize,
     remaining_total_bytes: usize,
     separator: usize,
-) -> Result<usize, String> {
+) -> Result<Option<usize>, String> {
     let reserved = group_metadata_bytes(group)?.saturating_add(separator);
-    let item_budget = remaining_total_bytes.saturating_sub(reserved);
+    if reserved > remaining_total_bytes {
+        return Ok(None);
+    }
+    let item_budget = remaining_total_bytes - reserved;
     let mut kept_items = 0usize;
     let mut kept_bytes = 0usize;
     for item in &group.items {
@@ -645,7 +678,7 @@ fn fit_group_to_budget(
         group.items.truncate(kept_items);
         group.truncated = true;
     }
-    Ok(reserved.saturating_add(kept_bytes))
+    Ok(Some(reserved.saturating_add(kept_bytes)))
 }
 
 fn raw_library_title<'a>(
@@ -922,7 +955,9 @@ mod tests {
             truncated: false,
             error: None,
         };
-        let used = fit_group_to_budget(&mut group, 1, MAX_AGGREGATE_LIBRARY_BYTES, 0).unwrap();
+        let used = fit_group_to_budget(&mut group, 1, MAX_AGGREGATE_LIBRARY_BYTES, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(group.items.len(), 1);
         assert!(group.truncated);
         assert!(used > 0);
@@ -935,10 +970,10 @@ mod tests {
             truncated: false,
             error: None,
         };
-        let used = fit_group_to_budget(&mut byte_limited, 10, 0, 1).unwrap();
-        assert!(used > 0);
-        assert!(byte_limited.items.is_empty());
-        assert!(byte_limited.truncated);
+        let fitted = fit_group_to_budget(&mut byte_limited, 10, 0, 1).unwrap();
+        assert!(fitted.is_none());
+        assert_eq!(byte_limited.items.len(), 1);
+        assert!(!byte_limited.truncated);
 
         let mut empty = LibraryGroup {
             service_id: 3,
@@ -948,8 +983,48 @@ mod tests {
             truncated: false,
             error: Some("service returned HTTP 401".to_string()),
         };
-        fit_group_to_budget(&mut empty, 0, 0, 1).unwrap();
+        assert!(fit_group_to_budget(&mut empty, 0, 0, 1).unwrap().is_none());
         assert!(!empty.truncated);
         assert_eq!(empty.error.as_deref(), Some("service returned HTTP 401"));
+    }
+
+    #[test]
+    fn group_metadata_must_fit_remaining_budget_and_envelope_is_reserved() {
+        let group = LibraryGroup {
+            service_id: 1,
+            service_name: "Radarr".to_string(),
+            kind: "radarr".to_string(),
+            items: Vec::new(),
+            truncated: false,
+            error: Some("service returned HTTP 401".to_string()),
+        };
+        let metadata = group_metadata_bytes(&group).unwrap();
+        let mut too_tight = group.clone();
+        assert!(
+            fit_group_to_budget(&mut too_tight, 10, metadata - 1, 0)
+                .unwrap()
+                .is_none()
+        );
+        let mut exact = group;
+        let used = fit_group_to_budget(&mut exact, 10, metadata, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(used, metadata);
+        assert_eq!(exact.error.as_deref(), Some("service returned HTTP 401"));
+
+        let envelope = library_envelope_bytes().unwrap();
+        let empty = serde_json::to_vec(&LibraryResponse {
+            groups: Vec::new(),
+            groups_truncated: false,
+        })
+        .unwrap();
+        assert!(envelope > empty.len());
+        let mut truncated = LibraryResponse {
+            groups: Vec::new(),
+            groups_truncated: true,
+        };
+        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), envelope);
+        truncated.groups_truncated = false;
+        assert_eq!(serde_json::to_vec(&truncated).unwrap().len(), empty.len());
     }
 }

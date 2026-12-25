@@ -737,8 +737,9 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let groups = response_json(response).await;
-    let groups = groups.as_array().unwrap();
+    let response = response_json(response).await;
+    assert!(response.get("groupsTruncated").is_none());
+    let groups = response["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 5);
 
     let radarr = groups
@@ -791,7 +792,7 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
         .unwrap();
     assert_eq!(filtered.status(), StatusCode::OK);
     let filtered = response_json(filtered).await;
-    let filtered = filtered.as_array().unwrap();
+    let filtered = filtered["groups"].as_array().unwrap();
     assert_eq!(filtered.len(), 2);
     let good = filtered
         .iter()
