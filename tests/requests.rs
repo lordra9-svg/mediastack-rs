@@ -4,6 +4,10 @@ use http_body_util::BodyExt;
 use mediastack_rs::bootstrap;
 use mediastack_rs::build_app;
 use mediastack_rs::db;
+use mediastack_rs::repositories::sqlite::{SqliteRequestRepository, SqliteServiceRepository};
+use mediastack_rs::repositories::{
+    RepositoryError, RequestFields, RequestRepository, ServiceFields, ServiceRepository,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -760,4 +764,111 @@ async fn request_history_and_service_kind_guards() {
     assert_eq!(wrong_kind_link.status(), StatusCode::BAD_REQUEST);
     let errors = response_json(wrong_kind_link).await;
     assert_eq!(errors[0]["propertyName"], "serviceId");
+}
+
+#[tokio::test]
+async fn repository_enforces_service_link_guards_under_direct_writes() {
+    let pool = db::connect_memory().await.expect("in-memory database");
+    let services = SqliteServiceRepository::new(pool.clone());
+    let requests = SqliteRequestRepository::new(pool);
+    let now = "2026-01-01T00:00:00.000Z";
+
+    let service = services
+        .create(
+            ServiceFields {
+                name: "Radarr".to_string(),
+                kind: "radarr".to_string(),
+                base_url: "http://127.0.0.1:7878".to_string(),
+                api_key: "secret".to_string(),
+                enable: true,
+                priority: 0,
+            },
+            now,
+        )
+        .await
+        .expect("service");
+    let created = requests
+        .create(
+            RequestFields {
+                kind: "radarr".to_string(),
+                title: "Linked".to_string(),
+                year: Some(1999),
+                service_id: Some(service.id),
+                remote_id: Some(1),
+                status: "wanted".to_string(),
+                note: None,
+            },
+            now,
+        )
+        .await
+        .expect("request");
+    assert_eq!(created.service_id, Some(service.id));
+
+    let kind_change = services
+        .update(
+            service.id,
+            ServiceFields {
+                name: "Radarr".to_string(),
+                kind: "sonarr".to_string(),
+                base_url: "http://127.0.0.1:7878".to_string(),
+                api_key: "secret".to_string(),
+                enable: true,
+                priority: 0,
+            },
+            service.version,
+            now,
+        )
+        .await;
+    assert!(matches!(
+        kind_change,
+        Err(RepositoryError::ServiceKindInUse)
+    ));
+
+    let mismatched_kind = requests
+        .create(
+            RequestFields {
+                kind: "sonarr".to_string(),
+                title: "Mismatched kind".to_string(),
+                year: None,
+                service_id: Some(service.id),
+                remote_id: None,
+                status: "wanted".to_string(),
+                note: None,
+            },
+            now,
+        )
+        .await;
+    assert!(matches!(
+        mismatched_kind,
+        Err(RepositoryError::InvalidServiceLink)
+    ));
+
+    let missing_service = requests
+        .create(
+            RequestFields {
+                kind: "radarr".to_string(),
+                title: "Missing service".to_string(),
+                year: None,
+                service_id: Some(999_999),
+                remote_id: None,
+                status: "wanted".to_string(),
+                note: None,
+            },
+            now,
+        )
+        .await;
+    assert!(matches!(
+        missing_service,
+        Err(RepositoryError::InvalidServiceLink)
+    ));
+
+    assert!(services.delete(service.id).await.expect("delete service"));
+    let detached = requests
+        .get(created.id)
+        .await
+        .expect("get request")
+        .expect("request exists");
+    assert_eq!(detached.service_id, None);
+    assert_eq!(detached.version, created.version + 1);
+    assert_ne!(detached.updated_at, now);
 }
