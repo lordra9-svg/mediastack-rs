@@ -1,7 +1,6 @@
 use serde::Serialize;
 
 use crate::models::ManagedService;
-use crate::services::ServiceRegistry;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +24,7 @@ impl ServiceResource {
             name: service.name.clone(),
             kind: service.kind.clone(),
             base_url: service.base_url.clone(),
-            api_key: ServiceRegistry::mask_secret().to_string(),
+            api_key: servarr_secret::mask_secret().to_string(),
             enable: service.enable,
             priority: service.priority,
             added: service.added.clone(),

@@ -1,19 +1,16 @@
 use std::sync::Arc;
 
-use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use rand::RngCore;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use servarr_auth::{
+    DEFAULT_SESSION_DAYS, constant_time_eq, generate_token, hash_password, hash_token, now_rfc3339,
+    session_timestamps, validate_password, validate_username, verify_password,
+};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::OnceCell;
 
 use super::ServiceError;
 use crate::repositories::auth::{AUTH_REVISION_SETTING, AuthRepository, NewUser, UserRecord};
 
-const SESSION_DAYS: i64 = 7;
 pub const SESSION_COOKIE: &str = "mediastack_session";
 const API_KEY_SETTING: &str = "auth.api_key";
 
@@ -104,8 +101,9 @@ impl AuthService {
         }
 
         self.check_revision(expected_revision).await?;
-        let username = validate_username(username)?;
-        validate_password(password)?;
+        let username = validate_username(username)
+            .map_err(|error| ServiceError::BadRequest(error.to_string()))?;
+        validate_password(password).map_err(|error| ServiceError::BadRequest(error.to_string()))?;
 
         let user = self.create_user(&username, password).await?;
         let revision = self.auth_revision().await?;
@@ -251,7 +249,8 @@ impl AuthService {
             .insert_user(NewUser {
                 identifier: uuid::Uuid::new_v4().to_string(),
                 username: username.to_string(),
-                password_hash: hash_password(password)?,
+                password_hash: hash_password(password)
+                    .map_err(|error| ServiceError::Internal(anyhow::anyhow!(error.to_string())))?,
                 created_at: now.clone(),
                 updated_at: now,
             })
@@ -262,15 +261,18 @@ impl AuthService {
 
     async fn create_session(&self, user_id: i64) -> Result<String, ServiceError> {
         let token = generate_token();
-        let now = OffsetDateTime::now_utc();
-        let expires_at = (now + time::Duration::days(SESSION_DAYS))
-            .format(&Rfc3339)
-            .unwrap_or_default();
-        let now = now.format(&Rfc3339).unwrap_or_default();
+        let timestamps = session_timestamps(OffsetDateTime::now_utc(), DEFAULT_SESSION_DAYS);
 
-        self.repository.delete_expired_sessions(&now).await?;
         self.repository
-            .create_session(&hash_token(&token), user_id, &expires_at, &now)
+            .delete_expired_sessions(&timestamps.now)
+            .await?;
+        self.repository
+            .create_session(
+                &hash_token(&token),
+                user_id,
+                &timestamps.expires_at,
+                &timestamps.now,
+            )
             .await?;
 
         Ok(token)
@@ -297,81 +299,4 @@ fn api_key_value(api_key: Option<String>) -> Option<String> {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
         })
-}
-
-fn validate_username(username: &str) -> Result<String, ServiceError> {
-    let username = username.trim();
-
-    if username.len() < 3 || username.len() > 64 {
-        return Err(ServiceError::BadRequest(
-            "username must be between 3 and 64 characters".to_string(),
-        ));
-    }
-
-    if username.chars().any(char::is_whitespace) {
-        return Err(ServiceError::BadRequest(
-            "username must not contain whitespace".to_string(),
-        ));
-    }
-
-    Ok(username.to_string())
-}
-
-fn validate_password(password: &str) -> Result<(), ServiceError> {
-    if password.len() < 8 || password.len() > 1024 {
-        return Err(ServiceError::BadRequest(
-            "password must be between 8 and 1024 characters".to_string(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn hash_password(password: &str) -> Result<String, ServiceError> {
-    let salt = SaltString::generate(&mut OsRng);
-
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|error| ServiceError::Internal(anyhow::anyhow!(error.to_string())))
-}
-
-fn verify_password(password_hash: &str, password: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(password_hash) else {
-        return false;
-    };
-
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
-}
-
-fn generate_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
-fn hash_token(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-
-    let mut difference = 0u8;
-
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-
-    difference == 0
-}
-
-fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
 }

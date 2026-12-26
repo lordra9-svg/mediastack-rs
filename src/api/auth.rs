@@ -4,6 +4,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use servarr_auth::{
+    clear_session_cookie, scoped_session_cookie_name, session_cookie, session_cookie_value,
+};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -49,7 +52,7 @@ pub async fn setup(
         .await?;
 
     let cookie = session_cookie(
-        &session_cookie_name(revision),
+        &scoped_session_cookie_name(crate::services::auth::SESSION_COOKIE, revision),
         &token,
         state.auth.secure_cookies(),
     );
@@ -76,7 +79,7 @@ pub async fn login(
         .await?;
 
     let cookie = session_cookie(
-        &session_cookie_name(revision),
+        &scoped_session_cookie_name(crate::services::auth::SESSION_COOKIE, revision),
         &token,
         state.auth.secure_cookies(),
     );
@@ -98,7 +101,7 @@ pub async fn logout(
     if let Some((name, token)) = cookie_pair(&headers, revision)
         && state.auth.logout(&token).await?
     {
-        let cookie = clear_cookie(&name, state.auth.secure_cookies());
+        let cookie = clear_session_cookie(&name, state.auth.secure_cookies());
         return Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response());
     }
 
@@ -153,66 +156,24 @@ pub async fn require_auth(
     .into_response()
 }
 
-fn session_cookie_name(revision: i64) -> String {
-    format!("{}_r{revision}", crate::services::auth::SESSION_COOKIE)
-}
-
 fn cookie_token(headers: &HeaderMap, revision: i64) -> Option<String> {
     cookie_pair(headers, revision).map(|(_, value)| value)
 }
 
 fn cookie_pair(headers: &HeaderMap, revision: i64) -> Option<(String, String)> {
-    let name = session_cookie_name(revision);
+    let name = scoped_session_cookie_name(crate::services::auth::SESSION_COOKIE, revision);
     let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
 
-    cookies.split(';').find_map(|cookie| {
-        let (cookie_name, value) = cookie.trim().split_once('=')?;
-
-        if cookie_name == name {
-            Some((name.clone(), value.to_string()))
-        } else {
-            None
-        }
-    })
+    session_cookie_value(cookies, &name).map(|value| (name, value.to_string()))
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers
+    let origin = headers
         .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return true;
-    };
-    let Some(host) = headers
+        .and_then(|value| value.to_str().ok());
+    let host = headers
         .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
+        .and_then(|value| value.to_str().ok());
 
-    authority
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(host.trim())
-}
-
-fn session_cookie(name: &str, token: &str, secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-
-    format!(
-        "{name}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
-        60 * 60 * 24 * 7,
-        secure
-    )
-}
-
-fn clear_cookie(name: &str, secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-
-    format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+    servarr_auth::same_origin(origin, host)
 }
