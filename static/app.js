@@ -17,6 +17,7 @@
   let authSuccessGeneration = 0;
   let authAttemptGeneration = 0;
   let authStatusGeneration = 0;
+  let authStatusLatest = null;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -55,12 +56,10 @@
         state.authenticated = false;
         state.setupRequired = false;
         let status = null;
-        let superseded = false;
         try {
           status = await refreshAuthStatus(nextGeneration);
-          if (status === null) superseded = true;
         } catch { /* keep the last known auth revision */ }
-        if (nextGeneration === authGeneration && !superseded) {
+        if (nextGeneration === authGeneration) {
           if (status && status.authenticated) {
             state.authenticated = true;
             renderShell();
@@ -87,13 +86,28 @@
   }
 
   async function refreshAuthStatus(expectedGeneration = null) {
-    const sequence = ++authStatusGeneration;
-    const status = await request('/api/v1/auth/status');
-    if (sequence !== authStatusGeneration) return null;
-    if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
-    state.setupRequired = Boolean(status.setupRequired);
-    state.authRevision = Number(status.authRevision || 0);
-    return status;
+    let sequence = ++authStatusGeneration;
+    let pending = request('/api/v1/auth/status');
+    authStatusLatest = { sequence, pending };
+    while (true) {
+      let status = null;
+      let error = null;
+      try {
+        status = await pending;
+      } catch (failure) {
+        error = failure;
+      }
+      if (sequence === authStatusGeneration) {
+        if (error) throw error;
+        if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
+        state.setupRequired = Boolean(status.setupRequired);
+        state.authRevision = Number(status.authRevision || 0);
+        return status;
+      }
+      const latest = authStatusLatest;
+      sequence = latest.sequence;
+      pending = latest.pending;
+    }
   }
 
   async function requireVersionedMutations() {
@@ -106,7 +120,7 @@
   async function authStillCurrent(generation, revision) {
     if (generation !== authGeneration) return false;
     const status = await refreshAuthStatus(generation);
-    if (!status || generation !== authGeneration) return false;
+    if (generation !== authGeneration) return false;
     const statusRevision = Number(status.authRevision || 0);
     if (!status.authenticated) {
       if (statusRevision === state.authRevision) {
@@ -223,11 +237,10 @@
           renderShell();
         } catch (error) {
           if (generation === authGeneration) {
-            let statusKnown = true;
             if (error.message.startsWith('409:')) {
-              try { statusKnown = (await refreshAuthStatus(generation)) !== null; } catch { /* keep the last known auth revision */ }
+              try { await refreshAuthStatus(generation); } catch { /* keep the last known auth revision */ }
             }
-            if (generation === authGeneration && statusKnown) {
+            if (generation === authGeneration) {
               if (error.message.startsWith('409:') && isSetup !== state.setupRequired) renderAuth(error.message);
               else message.replaceChildren(renderError(error.message));
             }
@@ -291,12 +304,10 @@
         authGeneration += 1;
         const generation = authGeneration;
         let status = null;
-        let superseded = false;
         try {
           status = await refreshAuthStatus(generation);
-          if (status === null) superseded = true;
         } catch { /* login will refresh the revision on conflict */ }
-        if (generation !== authGeneration || superseded) return;
+        if (generation !== authGeneration) return;
         if (status && status.authenticated) {
           state.authenticated = true;
           renderShell();
