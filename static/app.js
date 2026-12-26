@@ -105,7 +105,22 @@
     return request('/api/v1/auth/status', 'GET', null, AUTH_STATUS_TIMEOUT_MS);
   }
 
+  function authStatusDeadlineError() {
+    const error = new Error('Request timed out.');
+    error.name = 'AuthStatusDeadline';
+    return error;
+  }
+
+  function withDeadline(promise, deadline) {
+    let timer = null;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(authStatusDeadlineError()), Math.max(0, deadline - Date.now()));
+    });
+    return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+  }
+
   async function refreshAuthStatus(expectedGeneration = null) {
+    const deadline = Date.now() + AUTH_STATUS_TIMEOUT_MS;
     let sequence = ++authStatusGeneration;
     let entry = { sequence, pending: fetchAuthStatus(), settled: false };
     authStatusLatest = entry;
@@ -113,10 +128,11 @@
       let status = null;
       let error = null;
       try {
-        status = await entry.pending;
+        status = await withDeadline(entry.pending, deadline);
       } catch (failure) {
         error = failure;
       }
+      if (error && error.name === 'AuthStatusDeadline') throw error;
       entry.settled = true;
       if (sequence === authStatusGeneration) {
         if (error) throw error;
@@ -127,6 +143,7 @@
       }
       const latest = authStatusLatest;
       if (latest.settled) {
+        if (Date.now() >= deadline) throw authStatusDeadlineError();
         sequence = ++authStatusGeneration;
         entry = { sequence, pending: fetchAuthStatus(), settled: false };
         authStatusLatest = entry;
