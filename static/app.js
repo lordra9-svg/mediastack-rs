@@ -87,16 +87,17 @@
 
   async function refreshAuthStatus(expectedGeneration = null) {
     let sequence = ++authStatusGeneration;
-    let pending = request('/api/v1/auth/status');
-    authStatusLatest = { sequence, pending };
+    let entry = { sequence, pending: request('/api/v1/auth/status'), settled: false };
+    authStatusLatest = entry;
     while (true) {
       let status = null;
       let error = null;
       try {
-        status = await pending;
+        status = await entry.pending;
       } catch (failure) {
         error = failure;
       }
+      entry.settled = true;
       if (sequence === authStatusGeneration) {
         if (error) throw error;
         if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
@@ -105,8 +106,14 @@
         return status;
       }
       const latest = authStatusLatest;
+      if (latest.settled) {
+        sequence = ++authStatusGeneration;
+        entry = { sequence, pending: request('/api/v1/auth/status'), settled: false };
+        authStatusLatest = entry;
+        continue;
+      }
       sequence = latest.sequence;
-      pending = latest.pending;
+      entry = latest;
     }
   }
 
