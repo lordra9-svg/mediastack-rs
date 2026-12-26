@@ -694,9 +694,11 @@
           actions.push(h('button', {
             class: 'ghost small', type: 'button',
             onclick: async () => {
+              const generation = authGeneration;
               message.replaceChildren();
               try {
                 await requireVersionedMutations();
+                if (generation !== authGeneration) return;
                 await request('/api/v1/request/' + item.id, 'PUT', {
                   version: item.version,
                   kind: item.kind,
@@ -707,8 +709,11 @@
                   status: item.status === 'wanted' ? 'requested' : 'available',
                   note: item.note,
                 });
+                if (generation !== authGeneration) return;
                 await refresh();
-              } catch (error) { message.replaceChildren(renderError(error.message)); }
+              } catch (error) {
+                if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+              }
             },
           }, item.status === 'wanted' ? 'Mark requested' : 'Mark available'));
         }
@@ -716,16 +721,21 @@
           class: 'danger small', type: 'button',
           onclick: async () => {
             if (!confirm('Delete request for ' + item.title + '?')) return;
+            const generation = authGeneration;
             message.replaceChildren();
             try {
               await requireVersionedMutations();
+              if (generation !== authGeneration) return;
               const suffix = item.version === undefined
                 ? ''
                 : '?version=' + encodeURIComponent(item.version);
               await request('/api/v1/request/' + item.id + suffix, 'DELETE');
+              if (generation !== authGeneration) return;
               if (editingId === item.id) resetForm();
               await refresh();
-            } catch (error) { message.replaceChildren(renderError(error.message)); }
+            } catch (error) {
+              if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+            }
           },
         }, 'Delete'));
         return h('article', { class: 'list-item' },
@@ -766,20 +776,24 @@
         const session = formSession;
         const editing = editingId;
         const submitted = payload();
+        const generation = authGeneration;
         formMessage.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
-          if (formSession !== session) return;
+          if (formSession !== session || generation !== authGeneration) return;
           if (editing !== null) {
             await request('/api/v1/request/' + editing, 'PUT', submitted);
           } else {
             await request('/api/v1/request', 'POST', submitted);
           }
+          if (generation !== authGeneration) return;
           if (formSession === session) resetForm();
           await refresh();
         } catch (error) {
-          if (formSession === session) formMessage.replaceChildren(renderError(error.message));
+          if (formSession === session && generation === authGeneration) {
+            formMessage.replaceChildren(renderError(error.message));
+          }
         } finally {
           submitButton.disabled = false;
         }
