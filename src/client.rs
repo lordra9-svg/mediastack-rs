@@ -6,6 +6,21 @@ use serde_json::Value;
 
 use crate::models::RemoteStatus;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryItemError {
+    NotFound,
+    Other(String),
+}
+
+impl std::fmt::Display for LibraryItemError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(formatter, "service returned HTTP 404"),
+            Self::Other(message) => write!(formatter, "{message}"),
+        }
+    }
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -118,12 +133,16 @@ pub async fn fetch_library(
         .ok_or_else(|| "service returned invalid library response".to_string())
 }
 
-async fn send_get(client: &Client, url: Url, api_key: &str) -> Result<reqwest::Response, String> {
+fn json_headers(api_key: &str) -> Result<reqwest::header::HeaderMap, String> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     let key = HeaderValue::from_str(api_key).map_err(|_| "invalid service API key".to_string())?;
     headers.insert("x-api-key", key);
+    Ok(headers)
+}
 
+async fn send_get(client: &Client, url: Url, api_key: &str) -> Result<reqwest::Response, String> {
+    let headers = json_headers(api_key)?;
     let response = client
         .get(url)
         .headers(headers)
@@ -139,6 +158,90 @@ async fn send_get(client: &Client, url: Url, api_key: &str) -> Result<reqwest::R
     }
 
     Ok(response)
+}
+
+fn library_item_path(kind: &str, remote_id: i64) -> Result<String, String> {
+    let collection = match kind {
+        "radarr" => "/api/v3/movie",
+        "sonarr" => "/api/v3/series",
+        "lidarr" => "/api/v1/artist",
+        "readarr" => "/api/v1/author",
+        _ => return Err("unsupported service kind".to_string()),
+    };
+    Ok(format!("{collection}/{remote_id}"))
+}
+
+fn library_item_status_error(status: reqwest::StatusCode) -> LibraryItemError {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        LibraryItemError::NotFound
+    } else {
+        LibraryItemError::Other(format!("service returned HTTP {}", status.as_u16()))
+    }
+}
+
+pub async fn fetch_library_item(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    kind: &str,
+    remote_id: i64,
+) -> Result<Value, LibraryItemError> {
+    let path = library_item_path(kind, remote_id).map_err(LibraryItemError::Other)?;
+    let url = endpoint_url(base_url, &path).map_err(LibraryItemError::Other)?;
+    let headers = json_headers(api_key).map_err(LibraryItemError::Other)?;
+    let response = client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|error| LibraryItemError::Other(request_error(error)))?;
+    if !response.status().is_success() {
+        return Err(library_item_status_error(response.status()));
+    }
+    read_bounded_json(response, 1024 * 1024)
+        .await
+        .map_err(LibraryItemError::Other)
+}
+
+pub async fn update_library_item(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    kind: &str,
+    remote_id: i64,
+    monitored: bool,
+) -> Result<Value, LibraryItemError> {
+    let mut resource = fetch_library_item(client, base_url, api_key, kind, remote_id).await?;
+    let object = resource.as_object_mut().ok_or_else(|| {
+        LibraryItemError::Other("service returned invalid library item".to_string())
+    })?;
+    if object.get("id").and_then(Value::as_i64) != Some(remote_id) {
+        return Err(LibraryItemError::Other(
+            "service returned an unexpected library item".to_string(),
+        ));
+    }
+    object.insert("monitored".to_string(), Value::Bool(monitored));
+
+    let path = library_item_path(kind, remote_id).map_err(LibraryItemError::Other)?;
+    let url = endpoint_url(base_url, &path).map_err(LibraryItemError::Other)?;
+    let mut headers = json_headers(api_key).map_err(LibraryItemError::Other)?;
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = client
+        .put(url)
+        .headers(headers)
+        .json(&resource)
+        .send()
+        .await
+        .map_err(|error| LibraryItemError::Other(request_error(error)))?;
+    if !response.status().is_success() {
+        return Err(library_item_status_error(response.status()));
+    }
+    read_bounded_json(response, 1024 * 1024)
+        .await
+        .map_err(LibraryItemError::Other)
 }
 
 async fn read_bounded_json(response: reqwest::Response, max_bytes: usize) -> Result<Value, String> {
@@ -243,6 +346,26 @@ mod tests {
         assert_eq!(status.migration_version, 3);
         assert!(parse_status(&serde_json::json!({"appName": "Radarr"})).is_err());
         assert!(parse_status(&serde_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn builds_library_item_paths_and_maps_not_found() {
+        assert_eq!(library_item_path("radarr", 7).unwrap(), "/api/v3/movie/7");
+        assert_eq!(library_item_path("sonarr", 8).unwrap(), "/api/v3/series/8");
+        assert_eq!(library_item_path("lidarr", 9).unwrap(), "/api/v1/artist/9");
+        assert_eq!(
+            library_item_path("readarr", 10).unwrap(),
+            "/api/v1/author/10"
+        );
+        assert!(library_item_path("prowlarr", 1).is_err());
+        assert_eq!(
+            library_item_status_error(reqwest::StatusCode::NOT_FOUND),
+            LibraryItemError::NotFound
+        );
+        assert_eq!(
+            library_item_status_error(reqwest::StatusCode::BAD_GATEWAY),
+            LibraryItemError::Other("service returned HTTP 502".to_string())
+        );
     }
 
     #[test]

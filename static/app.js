@@ -169,6 +169,14 @@
     if (status.versionedMutations !== true) {
       throw new Error('Server no longer supports optimistic version checks (it may have been rolled back). Reload the panel before making changes.');
     }
+    return status;
+  }
+
+  async function requireLibraryItemMutations() {
+    const status = await requireVersionedMutations();
+    if (status.libraryItemMutations !== true) {
+      throw new Error('Server no longer supports library item updates (it may have been rolled back). Reload the panel before making changes.');
+    }
   }
 
   async function authStillCurrent(generation, revision, expectedSessionId = null) {
@@ -486,6 +494,107 @@
     ].map(([value, label]) => h('option', { value, selected: state.library.kind === value }, label)));
     const query = h('input', { id: 'library-query', placeholder: 'Filter titles…', value: state.library.query });
     const results = h('div');
+    const detail = h('div');
+    let detailToken = 0;
+
+    const closeDetail = () => {
+      detailToken += 1;
+      detail.replaceChildren();
+    };
+
+    const renderDetail = (item, feedback = null) => {
+      const canToggle = typeof item.monitored === 'boolean';
+      const monitored = h('input', { id: 'library-detail-monitored', type: 'checkbox' });
+      monitored.checked = item.monitored === true;
+      monitored.disabled = !canToggle;
+      const saveButton = h('button', { class: 'primary small', type: 'submit', disabled: !canToggle }, 'Save');
+      const message = h('div');
+      if (feedback) message.append(feedback);
+      const title = item.title + (item.year ? ' (' + item.year + ')' : '');
+      const rows = [
+        h('dt', {}, 'Service'), h('dd', {}, item.serviceName + ' (' + item.kind + ')'),
+        h('dt', {}, 'Remote id'), h('dd', {}, String(item.remoteId)),
+      ];
+      if (item.year) rows.push(h('dt', {}, 'Year'), h('dd', {}, String(item.year)));
+      if (item.status) rows.push(h('dt', {}, 'Status'), h('dd', {}, item.status));
+      if (item.path) rows.push(h('dt', {}, 'Path'), h('dd', {}, item.path));
+
+      let saving = false;
+      const form = h('form', {
+        onsubmit: async (event) => {
+          event.preventDefault();
+          if (saving || !canToggle) return;
+          saving = true;
+          saveButton.disabled = true;
+          message.replaceChildren();
+          const generation = authGeneration;
+          const revision = state.authRevision;
+          const token = detailToken;
+          try {
+            await requireLibraryItemMutations();
+            if (token !== detailToken || generation !== authGeneration) return;
+            if (!(await authStillCurrent(generation, revision))) return;
+            if (token !== detailToken || generation !== authGeneration) return;
+            const updated = await request('/api/v1/library/' + item.serviceId + '/' + item.remoteId, 'PUT', {
+              version: item.serviceVersion,
+              monitored: monitored.checked,
+            });
+            if (token !== detailToken || generation !== authGeneration) return;
+            renderDetail(updated, h('div', { class: 'success' }, 'Monitored state updated.'));
+            load();
+          } catch (error) {
+            if (token === detailToken && generation === authGeneration) {
+              message.replaceChildren(renderError(error.message));
+            }
+          } finally {
+            saving = false;
+            if (token === detailToken && saveButton.isConnected) saveButton.disabled = !canToggle;
+          }
+        },
+      },
+        h('div', { class: 'field' },
+          h('label', { class: 'checkbox-row', for: 'library-detail-monitored' }, monitored, 'Monitored')
+        ),
+        canToggle ? null : h('div', { class: 'meta muted' }, 'This service did not report a monitored state.'),
+        h('div', { class: 'row' }, saveButton),
+        message
+      );
+
+      detail.replaceChildren(h('article', { class: 'card detail-panel' },
+        h('div', { class: 'card-head' },
+          h('span', { class: 'card-title' }, title),
+          h('button', { class: 'ghost small', type: 'button', onclick: closeDetail }, 'Close')
+        ),
+        h('dl', { class: 'kv' }, rows),
+        h('div', { class: 'spacer' }),
+        item.overview
+          ? h('p', {}, item.overview)
+          : h('p', { class: 'muted' }, 'No overview reported.'),
+        form
+      ));
+    };
+
+    const openDetail = async (serviceId, remoteId) => {
+      const token = ++detailToken;
+      detail.replaceChildren(h('article', { class: 'card detail-panel' },
+        h('p', { class: 'muted' }, 'Loading item details…')
+      ));
+      try {
+        const item = await request('/api/v1/library/' + serviceId + '/' + remoteId);
+        if (token !== detailToken) return;
+        renderDetail(item);
+      } catch (error) {
+        if (token !== detailToken) return;
+        detail.replaceChildren(h('article', { class: 'card detail-panel' },
+          h('div', { class: 'card-head' },
+            h('span', { class: 'card-title' }, 'Item details'),
+            h('button', { class: 'ghost small', type: 'button', onclick: closeDetail }, 'Close')
+          ),
+          renderError(error.message)
+        ));
+      }
+    };
+
     const load = async () => {
       const generation = ++libraryGeneration;
       state.library.kind = kind.value;
@@ -523,7 +632,13 @@
               h('div', { class: 'meta' }, [
                 item.monitored === true ? 'Monitored' : item.monitored === false ? 'Unmonitored' : '',
                 item.path ? ' · ' + item.path : '',
-              ].join(''))
+              ].join('')),
+              h('div', { class: 'actions' },
+                h('button', {
+                  class: 'ghost small', type: 'button',
+                  onclick: () => openDetail(item.serviceId, item.remoteId),
+                }, 'Details')
+              )
             ));
           }
           return h('article', { class: 'card' }, children);
@@ -545,7 +660,7 @@
       h('div', { class: 'field grow' }, h('label', { for: 'library-query' }, 'Title filter'), query),
       h('button', { class: 'primary', type: 'submit' }, 'Load')
     );
-    content.replaceChildren(sectionHead('Unified library'), form, results);
+    content.replaceChildren(sectionHead('Unified library'), form, detail, results);
     load();
   }
 

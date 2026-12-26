@@ -6,8 +6,8 @@ The project is MIT licensed and clean-room.
 
 A built-in web control panel is served at `/` (static HTML/CSS/JS with a strict
 self-only Content-Security-Policy). It supports setup/login, service health,
-unified library browsing, a request/watchlist queue, release search, and service
-management.
+unified library browsing with item details and monitored-state editing, a
+request/watchlist queue, release search, and service management.
 
 The public API lives under `/api/v1`:
 
@@ -18,6 +18,7 @@ The public API lives under `/api/v1`:
 - `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint; when `id` is supplied, a blank or masked `apiKey` tests with the stored key only for an enabled service and only when the optional `version` still matches (unless `baseUrl` changes, which requires an explicit key), and the row is rechecked after queueing before the probe is sent
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
+- `GET /api/v1/library/{serviceId}/{remoteId}` returns normalized details for one remote library item; `PUT /api/v1/library/{serviceId}/{remoteId}` with `{ version, monitored }` requires the managed service's current optimistic `version` (stale values return 409) and returns 202 with `Location` and the updated item. Updates fetch the remote resource, change only `monitored`, and PUT the full resource back for native *arr compatibility; remote 404s map to 404 and other remote failures to 502
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
 - Request/watchlist queue: `GET/POST /api/v1/request`, `GET/PUT/DELETE /api/v1/request/{id}` stores wanted/requested/available media items linked to a managed service and optional remote library id. `GET /api/v1/request` returns `{ historyId, sessionId, requests }`; every mutation must send that database-history `historyId` (`POST`/`PUT` field or `DELETE` query parameter) so a stale panel cannot target rows recreated after restoring a pre-upgrade database snapshot. Browser-session callers also receive their current `sessionId` from the queue response (and auth status) and must send it on every mutation; a missing value returns HTTP 400 and a session that changed after the queue was loaded (for example after another tab signs in or out) returns HTTP 409. API-key callers receive `sessionId: null` and are not bound to a browser session. `PUT` replaces editable fields, preserves status when omitted, and accepts an optional optimistic `version`; `DELETE` also accepts an optional optimistic `version` query parameter
 
@@ -109,7 +110,8 @@ predates optimistic version checks, drain open browser panels and revoke their
 sessions: older binaries ignore submitted `version` fields and can accept stale
 form writes over newer changes. Panels check `versionedMutations` in
 `/api/v1/system/status` before writes and refuse to mutate a server that does
-not advertise it, but draining remains the safe procedure. Restoring a
+not advertise it; they also check `libraryItemMutations` before remote library
+item updates. Draining remains the safe procedure. Restoring a
 pre-upgrade snapshot regenerates the request history id when migration 3 is
 applied, so request mutations from panels loaded against the previous database
 history are rejected with HTTP 409 until the panel reloads the queue.
@@ -143,4 +145,5 @@ HTTP (Axum)  ->  services  ->  repository traits  ->  SQLite implementation
 - Search queries enabled `prowlarr` services and wraps results with their service id/name.
 - Partial search results are returned if at least one Prowlarr succeeds; 502 is returned when all fail.
 - The request/watchlist queue validates kind, title, year, status, optional service-kind matching, and optional remote id; duplicate kind/title/year entries return HTTP 409. Deleting a linked service atomically clears the link and advances the request `version`/`updated_at`; changing a service kind while linked requests would no longer match is rejected, and database triggers enforce service-link consistency under concurrent writes.
+- Library item detail reads and monitored updates share the isolated library admission and concurrency budgets; updates merge the requested `monitored` value into the resource fetched from the service before writing it back.
 - Library groups normalize common `id`/title/year/monitored/path fields; groups are bounded to 5,000 filtered items and 1 MiB per service, and 20,000 items / 4 MiB total, setting `truncated: true` when items were trimmed. The response envelope is `{ groups, groupsTruncated }`; emitted groups preserve per-service metadata/errors, and `groupsTruncated: true` signals groups omitted because group metadata alone exceeded the remaining response budget. Library requests are admitted under a process-wide two-request budget covering serialization and chunked response delivery (30-second absolute delivery deadline enforced through body consumption, with timeout surfaced as a body error, and the deadline task releases admission and drops unsent body bytes even if body polling stalls); excess concurrent requests receive HTTP 429. Byte budgets include JSON envelope/array/group framing and metadata.

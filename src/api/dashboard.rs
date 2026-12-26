@@ -2,15 +2,15 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::models::{ServiceStatus, UnifiedSearchResult};
-use crate::services::ServiceError;
+use crate::models::{LibraryDetail, ServiceStatus, UnifiedSearchResult};
+use crate::services::{LibraryItemUpdate, ServiceError};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +214,57 @@ pub async fn library(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemUpdatePayload {
+    pub version: Option<i64>,
+    pub monitored: Option<bool>,
+}
+
+impl From<LibraryItemUpdatePayload> for LibraryItemUpdate {
+    fn from(payload: LibraryItemUpdatePayload) -> Self {
+        Self {
+            version: payload.version,
+            monitored: payload.monitored,
+        }
+    }
+}
+
+pub async fn library_item(
+    Path((service_id, remote_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+) -> Result<Json<LibraryDetail>, ApiError> {
+    let item = state.registry.library_detail(service_id, remote_id).await?;
+
+    Ok(Json(item))
+}
+
+#[allow(clippy::type_complexity)]
+pub async fn update_library_item(
+    Path((service_id, remote_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+    Json(payload): Json<LibraryItemUpdatePayload>,
+) -> Result<
+    (
+        StatusCode,
+        [(header::HeaderName, String); 1],
+        Json<LibraryDetail>,
+    ),
+    ApiError,
+> {
+    let item = state
+        .registry
+        .update_library_item(service_id, remote_id, payload.into())
+        .await?;
+    let location = format!("/api/v1/library/{service_id}/{remote_id}");
+
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, location)],
+        Json(item),
+    ))
 }
 
 pub async fn search(
