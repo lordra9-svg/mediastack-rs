@@ -11,6 +11,10 @@ pub enum RepositoryError {
     NotFound,
     #[error("conflict")]
     Conflict,
+    #[error("invalid service link")]
+    InvalidServiceLink,
+    #[error("service kind is in use")]
+    ServiceKindInUse,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -56,6 +60,7 @@ pub trait ServiceRepository: Send + Sync {
 
 #[async_trait]
 pub trait RequestRepository: Send + Sync {
+    async fn history_id(&self) -> Result<String, RepositoryError>;
     async fn list(&self) -> Result<Vec<MediaRequest>, RepositoryError>;
     async fn get(&self, id: i64) -> Result<Option<MediaRequest>, RepositoryError>;
     async fn create(

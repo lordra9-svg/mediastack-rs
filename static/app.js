@@ -19,7 +19,7 @@
   let authAttemptGeneration = 0;
   let authStatusGeneration = 0;
   let authStatusLatest = null;
-  let requestsGeneration = 0;
+  let activeRequestsPanel = null;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -206,6 +206,7 @@
   }
 
   function renderAuthStatusError(error) {
+    activeRequestsPanel = null;
     const retry = h('button', {
       class: 'primary', type: 'button',
       onclick: () => {
@@ -240,6 +241,7 @@
   }
 
   function renderInsecureTransport() {
+    activeRequestsPanel = null;
     replace(h('div', { class: 'app-shell' },
       transportWarning(),
       h('div', { class: 'panel auth-wrap' },
@@ -271,6 +273,7 @@
   }
 
   function renderSigningOut() {
+    activeRequestsPanel = null;
     replace(h('div', { class: 'app-shell' },
       transportWarning(),
       h('div', { class: 'panel auth-wrap' },
@@ -281,6 +284,7 @@
   }
 
   function renderAuth(initialError = null) {
+    activeRequestsPanel = null;
     if (isInsecureRemote()) {
       renderInsecureTransport();
       return;
@@ -418,6 +422,7 @@
   }
 
   function renderView(content) {
+    activeRequestsPanel = null;
     content.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     if (state.view === 'dashboard') loadDashboard(content);
     else if (state.view === 'library') loadLibrary(content);
@@ -586,6 +591,8 @@
   }
 
   function loadRequests(content) {
+    const panel = {};
+    activeRequestsPanel = panel;
     const list = h('div');
     const message = h('div');
     const formMessage = h('div');
@@ -610,6 +617,14 @@
     let editingId = null;
     let editingVersion = null;
     let formSession = 0;
+    let panelRevision = state.authRevision;
+    let panelHistoryId = null;
+    let panelEpoch = 0;
+    let refreshGeneration = 0;
+
+    const panelCurrent = () => activeRequestsPanel === panel;
+    const stillActive = (generation, epoch) =>
+      generation === authGeneration && epoch === panelEpoch && panelCurrent();
 
     const updateServiceOptions = () => {
       const current = service.value;
@@ -623,15 +638,29 @@
     kind.addEventListener('change', updateServiceOptions);
     updateServiceOptions();
 
+    const parseRemoteId = (raw) => {
+      const value = raw.trim();
+      if (!value) return undefined;
+      if (!/^[0-9]+$/.test(value)) throw new Error('Remote id must be a positive integer.');
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new Error('Remote id must be a positive integer up to 9007199254740991.');
+      }
+      return parsed;
+    };
+
     const payload = () => {
+      if (!panelHistoryId) throw new Error('Request queue is still loading; try again.');
       const data = {
+        historyId: panelHistoryId,
         kind: kind.value,
         title: title.value.trim(),
         status: status.value,
       };
       if (year.value.trim()) data.year = Number(year.value);
       if (service.value) data.serviceId = Number(service.value);
-      if (remoteId.value.trim()) data.remoteId = Number(remoteId.value);
+      const remote = parseRemoteId(remoteId.value);
+      if (remote !== undefined) data.remoteId = remote;
       const trimmedNote = note.value.trim();
       if (trimmedNote) data.note = trimmedNote;
       if (editingId !== null && editingVersion !== null) data.version = editingVersion;
@@ -655,6 +684,13 @@
     };
 
     const startEdit = (item) => {
+      if (item.remoteId !== null && item.remoteId !== undefined
+        && (!Number.isSafeInteger(item.remoteId) || item.remoteId <= 0)) {
+        formMessage.replaceChildren(renderError(
+          'This request has a remote id that cannot be represented safely in the browser; unlink or edit it through the API before editing here.'));
+        form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
       formSession += 1;
       editingId = item.id;
       editingVersion = item.version;
@@ -682,10 +718,15 @@
           ? 'No linked service'
           : ((services.find((entry) => entry.id === item.serviceId) || {}).name || 'Service #' + item.serviceId);
         const statusClass = item.status === 'available' ? 'good' : item.status === 'requested' ? '' : 'warn';
+        const remoteMeta = item.remoteId === null || item.remoteId === undefined
+          ? null
+          : Number.isSafeInteger(item.remoteId) && item.remoteId > 0
+            ? 'remote id ' + item.remoteId
+            : 'remote id unavailable (unsafe integer)';
         const meta = [
           item.year ? String(item.year) : null,
           linked,
-          item.remoteId ? 'remote id ' + item.remoteId : null,
+          remoteMeta,
         ].filter(Boolean).join(' · ');
         const actions = [
           h('button', { class: 'ghost small', type: 'button', onclick: () => startEdit(item) }, 'Edit'),
@@ -695,12 +736,21 @@
             class: 'ghost small', type: 'button',
             onclick: async () => {
               const generation = authGeneration;
-              const revision = state.authRevision;
+              const epoch = panelEpoch;
+              const history = panelHistoryId;
               message.replaceChildren();
               try {
+                if (!history) throw new Error('Request queue is still loading; try again.');
+                if (item.remoteId !== null && item.remoteId !== undefined
+                  && (!Number.isSafeInteger(item.remoteId) || item.remoteId <= 0)) {
+                  throw new Error('This request has a remote id that cannot be represented safely in the browser; update its status through the API.');
+                }
                 await requireVersionedMutations();
-                if (!(await authStillCurrent(generation, revision))) return;
+                if (!stillActive(generation, epoch)) return;
+                if (!(await ensurePanelSession(generation, epoch))) return;
+                if (!stillActive(generation, epoch) || panelHistoryId !== history) return;
                 await request('/api/v1/request/' + item.id, 'PUT', {
+                  historyId: history,
                   version: item.version,
                   kind: item.kind,
                   title: item.title,
@@ -710,10 +760,10 @@
                   status: item.status === 'wanted' ? 'requested' : 'available',
                   note: item.note,
                 });
-                if (generation !== authGeneration) return;
+                if (!stillActive(generation, epoch)) return;
                 await refresh();
               } catch (error) {
-                if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+                if (stillActive(generation, epoch)) message.replaceChildren(renderError(error.message));
               }
             },
           }, item.status === 'wanted' ? 'Mark requested' : 'Mark available'));
@@ -723,20 +773,24 @@
           onclick: async () => {
             if (!confirm('Delete request for ' + item.title + '?')) return;
             const generation = authGeneration;
-            const revision = state.authRevision;
+            const epoch = panelEpoch;
+            const history = panelHistoryId;
             message.replaceChildren();
             try {
+              if (!history) throw new Error('Request queue is still loading; try again.');
               await requireVersionedMutations();
-              if (!(await authStillCurrent(generation, revision))) return;
-              const suffix = item.version === undefined
-                ? ''
-                : '?version=' + encodeURIComponent(item.version);
-              await request('/api/v1/request/' + item.id + suffix, 'DELETE');
-              if (generation !== authGeneration) return;
+              if (!stillActive(generation, epoch)) return;
+              if (!(await ensurePanelSession(generation, epoch))) return;
+              if (!stillActive(generation, epoch) || panelHistoryId !== history) return;
+              const params = new URLSearchParams();
+              if (item.version !== undefined) params.set('version', item.version);
+              params.set('historyId', history);
+              await request('/api/v1/request/' + item.id + '?' + params.toString(), 'DELETE');
+              if (!stillActive(generation, epoch)) return;
               if (editingId === item.id) resetForm();
               await refresh();
             } catch (error) {
-              if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+              if (stillActive(generation, epoch)) message.replaceChildren(renderError(error.message));
             }
           },
         }, 'Delete'));
@@ -755,19 +809,58 @@
       })));
     };
 
+    const invalidateForRevision = () => {
+      panelEpoch += 1;
+      panelRevision = state.authRevision;
+      resetForm();
+      message.replaceChildren(renderError('Your session changed in another tab; the request panel was reloaded.'));
+      list.replaceChildren(h('p', { class: 'muted' }, 'Reloading requests…'));
+      refresh();
+    };
+
+    const ensurePanelSession = async (generation, epoch) => {
+      if (!stillActive(generation, epoch)) return false;
+      if (!(await authStillCurrent(generation, panelRevision))) {
+        if (generation === authGeneration && epoch === panelEpoch && panelCurrent()
+          && state.authenticated && state.authRevision !== panelRevision) {
+          invalidateForRevision();
+        }
+        return false;
+      }
+      return stillActive(generation, epoch) && state.authRevision === panelRevision;
+    };
+
     const refresh = async () => {
-      const generation = ++requestsGeneration;
+      if (!panelCurrent()) return;
+      const generation = ++refreshGeneration;
+      const revision = panelRevision;
       try {
-        const [items, serviceList] = await Promise.all([
+        const [queue, serviceList] = await Promise.all([
           request('/api/v1/request'),
           request('/api/v1/service'),
         ]);
-        if (generation !== requestsGeneration) return;
+        if (!panelCurrent() || generation !== refreshGeneration) return;
+        if (state.authRevision !== revision) {
+          invalidateForRevision();
+          return;
+        }
+        const historyId = queue && typeof queue.historyId === 'string' ? queue.historyId : '';
+        if (!historyId) {
+          list.replaceChildren(renderError('Request queue response is missing its history id.'));
+          return;
+        }
+        const historyChanged = panelHistoryId !== null && panelHistoryId !== historyId;
+        panelHistoryId = historyId;
         services = serviceList;
         updateServiceOptions();
-        renderList(items);
+        if (historyChanged) {
+          panelEpoch += 1;
+          resetForm();
+          message.replaceChildren(renderError('The request queue history changed; the list was reloaded.'));
+        }
+        renderList(Array.isArray(queue.requests) ? queue.requests : []);
       } catch (error) {
-        if (generation !== requestsGeneration) return;
+        if (!panelCurrent() || generation !== refreshGeneration) return;
         list.replaceChildren(renderError(error.message));
       }
     };
@@ -777,26 +870,27 @@
         event.preventDefault();
         const session = formSession;
         const editing = editingId;
-        const submitted = payload();
         const generation = authGeneration;
-        const revision = state.authRevision;
+        const epoch = panelEpoch;
         formMessage.replaceChildren();
         submitButton.disabled = true;
         try {
+          const submitted = payload();
           await requireVersionedMutations();
-          if (formSession !== session || generation !== authGeneration) return;
-          if (!(await authStillCurrent(generation, revision))) return;
-          if (formSession !== session || generation !== authGeneration) return;
+          if (formSession !== session || !stillActive(generation, epoch)) return;
+          if (!(await ensurePanelSession(generation, epoch))) return;
+          if (formSession !== session || !stillActive(generation, epoch)) return;
+          if (panelHistoryId !== submitted.historyId) return;
           if (editing !== null) {
             await request('/api/v1/request/' + editing, 'PUT', submitted);
           } else {
             await request('/api/v1/request', 'POST', submitted);
           }
-          if (generation !== authGeneration) return;
+          if (!stillActive(generation, epoch)) return;
           if (formSession === session) resetForm();
           await refresh();
         } catch (error) {
-          if (formSession === session && generation === authGeneration) {
+          if (formSession === session && stillActive(generation, epoch)) {
             formMessage.replaceChildren(renderError(error.message));
           }
         } finally {

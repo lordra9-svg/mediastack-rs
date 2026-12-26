@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
-use crate::models::MediaRequest;
+use crate::models::{MediaRequest, RequestQueue};
 use crate::repositories::{RepositoryError, RequestFields, RequestRepository, ServiceRepository};
 
 const REQUEST_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr"];
@@ -13,6 +13,7 @@ const MAX_YEAR: i32 = 3000;
 
 #[derive(Debug, Clone, Default)]
 pub struct RequestInput {
+    pub history_id: Option<String>,
     pub version: Option<i64>,
     pub kind: Option<String>,
     pub title: Option<String>,
@@ -39,8 +40,13 @@ impl RequestService {
         }
     }
 
-    pub async fn list(&self) -> Result<Vec<MediaRequest>, ServiceError> {
-        Ok(self.repository.list().await?)
+    pub async fn list(&self) -> Result<RequestQueue, ServiceError> {
+        let history_id = self.repository.history_id().await?;
+        let requests = self.repository.list().await?;
+        Ok(RequestQueue {
+            history_id,
+            requests,
+        })
     }
 
     pub async fn get(&self, id: i64) -> Result<MediaRequest, ServiceError> {
@@ -51,7 +57,9 @@ impl RequestService {
     }
 
     pub async fn create(&self, input: RequestInput) -> Result<MediaRequest, ServiceError> {
+        let history_id = input.history_id.clone();
         let fields = validate_input(input, None)?;
+        self.ensure_history(history_id.as_deref()).await?;
         self.validate_service_link(&fields).await?;
         match self.repository.create(fields, &now_rfc3339()).await {
             Ok(request) => Ok(request),
@@ -61,6 +69,7 @@ impl RequestService {
     }
 
     pub async fn update(&self, id: i64, input: RequestInput) -> Result<MediaRequest, ServiceError> {
+        let history_id = input.history_id.clone();
         let existing = self.get(id).await?;
         if let Some(expected_version) = input.version {
             if expected_version <= 0 {
@@ -76,6 +85,7 @@ impl RequestService {
             }
         }
         let fields = validate_input(input, Some(existing.status))?;
+        self.ensure_history(history_id.as_deref()).await?;
         self.validate_service_link(&fields).await?;
         match self
             .repository
@@ -99,14 +109,22 @@ impl RequestService {
         }
     }
 
-    pub async fn delete(&self, id: i64, expected_version: Option<i64>) -> Result<(), ServiceError> {
+    pub async fn delete(
+        &self,
+        id: i64,
+        expected_version: Option<i64>,
+        history_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        if let Some(expected_version) = expected_version
+            && expected_version <= 0
+        {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "version",
+                "Version must be positive",
+            )]));
+        }
+        self.ensure_history(history_id).await?;
         if let Some(expected_version) = expected_version {
-            if expected_version <= 0 {
-                return Err(ServiceError::Validation(vec![ValidationError::new(
-                    "version",
-                    "Version must be positive",
-                )]));
-            }
             if self
                 .repository
                 .delete_if_version(id, expected_version)
@@ -131,6 +149,24 @@ impl RequestService {
                 "request {id} was not found"
             )))
         }
+    }
+
+    async fn ensure_history(&self, provided: Option<&str>) -> Result<(), ServiceError> {
+        let provided = provided.map(str::trim).unwrap_or("");
+        if provided.is_empty() {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "historyId",
+                "History id is required; reload the request queue",
+            )]));
+        }
+        let current = self.repository.history_id().await?;
+        if provided != current {
+            return Err(ServiceError::Conflict(
+                "request database history changed; reload the request queue and try again"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     async fn validate_service_link(&self, fields: &RequestFields) -> Result<(), ServiceError> {

@@ -4,13 +4,14 @@ use axum::http::{StatusCode, header};
 
 use crate::AppState;
 use crate::error::ApiError;
-use crate::models::MediaRequest;
+use crate::models::{MediaRequest, RequestQueue};
 use crate::services::RequestInput;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestPayload {
+    pub history_id: Option<String>,
     pub version: Option<i64>,
     pub kind: String,
     pub title: String,
@@ -24,6 +25,7 @@ pub struct RequestPayload {
 impl From<RequestPayload> for RequestInput {
     fn from(payload: RequestPayload) -> Self {
         Self {
+            history_id: payload.history_id,
             version: payload.version,
             kind: Some(payload.kind),
             title: Some(payload.title),
@@ -36,10 +38,10 @@ impl From<RequestPayload> for RequestInput {
     }
 }
 
-pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<MediaRequest>>, ApiError> {
-    let requests = state.requests.list().await?;
+pub async fn list(State(state): State<AppState>) -> Result<Json<RequestQueue>, ApiError> {
+    let queue = state.requests.list().await?;
 
-    Ok(Json(requests))
+    Ok(Json(queue))
 }
 
 pub async fn get(
@@ -97,8 +99,10 @@ pub async fn update(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeleteQuery {
     pub version: Option<i64>,
+    pub history_id: Option<String>,
 }
 
 pub async fn delete(
@@ -106,7 +110,10 @@ pub async fn delete(
     Query(query): Query<DeleteQuery>,
     State(state): State<AppState>,
 ) -> Result<StatusCode, ApiError> {
-    state.requests.delete(id, query.version).await?;
+    state
+        .requests
+        .delete(id, query.version, query.history_id.as_deref())
+        .await?;
 
     Ok(StatusCode::OK)
 }

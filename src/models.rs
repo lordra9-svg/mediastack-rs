@@ -36,6 +36,13 @@ pub struct MediaRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct RequestQueue {
+    pub history_id: String,
+    pub requests: Vec<MediaRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteStatus {
     pub app_name: String,
     pub instance_name: String,

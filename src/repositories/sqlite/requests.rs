@@ -18,6 +18,19 @@ impl SqliteRequestRepository {
 
 #[async_trait]
 impl RequestRepository for SqliteRequestRepository {
+    async fn history_id(&self) -> Result<String, RepositoryError> {
+        let history_id = sqlx::query_scalar::<_, String>(
+            "SELECT history_id FROM media_request_meta WHERE singleton = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        history_id.ok_or_else(|| {
+            RepositoryError::Internal(anyhow::anyhow!("request history id is missing"))
+        })
+    }
+
     async fn list(&self) -> Result<Vec<MediaRequest>, RepositoryError> {
         let rows = sqlx::query_as::<_, RequestRow>(
             "SELECT id, version, kind, title, year, service_id, remote_id, status, note, added, created_at, updated_at FROM media_requests ORDER BY id DESC",

@@ -30,6 +30,24 @@ async fn response_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("json response")
 }
 
+async fn request_history(app: &axum::Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            authed(Request::builder().uri("/api/v1/request"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    body["historyId"]
+        .as_str()
+        .expect("request history id")
+        .to_string()
+}
+
 async fn create_service(app: &axum::Router, name: &str, kind: &str) -> i64 {
     let response = app
         .clone()
@@ -76,6 +94,7 @@ async fn requests_require_auth() {
 async fn requests_create_list_update_and_delete() {
     let app = test_app().await;
     let service_id = create_service(&app, "Radarr", "radarr").await;
+    let history = request_history(&app).await;
 
     let create = app
         .clone()
@@ -88,6 +107,7 @@ async fn requests_create_list_update_and_delete() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "kind": "Radarr",
                     "title": "  The Matrix  ",
                     "year": 1999,
@@ -128,8 +148,10 @@ async fn requests_create_list_update_and_delete() {
         .unwrap();
     assert_eq!(list.status(), StatusCode::OK);
     let listed = response_json(list).await;
-    assert_eq!(listed.as_array().unwrap().len(), 1);
-    assert_eq!(listed[0]["title"], "The Matrix");
+    assert_eq!(listed["historyId"], history);
+    let requests = listed["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["title"], "The Matrix");
 
     let update = app
         .clone()
@@ -142,6 +164,7 @@ async fn requests_create_list_update_and_delete() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "version": 1,
                     "kind": "radarr",
                     "title": "The Matrix",
@@ -174,6 +197,7 @@ async fn requests_create_list_update_and_delete() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "version": 1,
                     "kind": "radarr",
                     "title": "Stale write",
@@ -198,6 +222,7 @@ async fn requests_create_list_update_and_delete() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "version": 0,
                     "kind": "radarr",
                     "title": "Invalid version"
@@ -228,7 +253,7 @@ async fn requests_create_list_update_and_delete() {
             authed(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/api/v1/request/1?version=1"),
+                    .uri(format!("/api/v1/request/1?version=1&historyId={history}")),
             )
             .body(Body::empty())
             .unwrap(),
@@ -243,7 +268,7 @@ async fn requests_create_list_update_and_delete() {
             authed(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/api/v1/request/1?version=0"),
+                    .uri(format!("/api/v1/request/1?version=0&historyId={history}")),
             )
             .body(Body::empty())
             .unwrap(),
@@ -258,7 +283,7 @@ async fn requests_create_list_update_and_delete() {
             authed(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/api/v1/request/1?version=2"),
+                    .uri(format!("/api/v1/request/1?version=2&historyId={history}")),
             )
             .body(Body::empty())
             .unwrap(),
@@ -283,6 +308,7 @@ async fn requests_validate_input_and_duplicates() {
     let app = test_app().await;
     let radarr_id = create_service(&app, "Radarr", "radarr").await;
     let sonarr_id = create_service(&app, "Sonarr", "sonarr").await;
+    let history = request_history(&app).await;
 
     let invalid = app
         .clone()
@@ -295,6 +321,7 @@ async fn requests_validate_input_and_duplicates() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "kind": "prowlarr",
                     "title": "",
                     "year": 1700,
@@ -335,6 +362,7 @@ async fn requests_validate_input_and_duplicates() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "kind": "radarr",
                     "title": "Mismatch",
                     "serviceId": sonarr_id
@@ -360,6 +388,7 @@ async fn requests_validate_input_and_duplicates() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "kind": "radarr",
                     "title": "Missing service",
                     "serviceId": 999
@@ -373,6 +402,7 @@ async fn requests_validate_input_and_duplicates() {
     assert_eq!(missing_service.status(), StatusCode::BAD_REQUEST);
 
     let payload = json!({
+        "historyId": history,
         "kind": "radarr",
         "title": "Arrival",
         "year": 2016,
@@ -406,6 +436,7 @@ async fn requests_validate_input_and_duplicates() {
             )
             .body(Body::from(
                 json!({
+                    "historyId": history,
                     "kind": "radarr",
                     "title": "arrival",
                     "year": 2016
@@ -434,6 +465,7 @@ async fn requests_validate_input_and_duplicates() {
     assert_eq!(delete_service.status(), StatusCode::OK);
 
     let after_service_delete = app
+        .clone()
         .oneshot(
             authed(Request::builder().uri("/api/v1/request/1"))
                 .body(Body::empty())
@@ -442,12 +474,29 @@ async fn requests_validate_input_and_duplicates() {
         .await
         .unwrap();
     assert_eq!(after_service_delete.status(), StatusCode::OK);
-    assert!(response_json(after_service_delete).await["serviceId"].is_null());
+    let detached = response_json(after_service_delete).await;
+    assert!(detached["serviceId"].is_null());
+    assert_eq!(detached["version"], 2);
+
+    let stale_delete = app
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/request/1?version=1&historyId={history}")),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_delete.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
 async fn request_update_preserves_omitted_status() {
     let app = test_app().await;
+    let history = request_history(&app).await;
     let created = app
         .clone()
         .oneshot(
@@ -458,7 +507,13 @@ async fn request_update_preserves_omitted_status() {
                     .header(header::CONTENT_TYPE, "application/json"),
             )
             .body(Body::from(
-                json!({"kind": "sonarr", "title": "Severance", "status": "requested"}).to_string(),
+                json!({
+                    "historyId": history,
+                    "kind": "sonarr",
+                    "title": "Severance",
+                    "status": "requested"
+                })
+                .to_string(),
             ))
             .unwrap(),
         )
@@ -475,8 +530,14 @@ async fn request_update_preserves_omitted_status() {
                     .header(header::CONTENT_TYPE, "application/json"),
             )
             .body(Body::from(
-                json!({"version": 1, "kind": "sonarr", "title": "Severance", "note": "Updated"})
-                    .to_string(),
+                json!({
+                    "historyId": history,
+                    "version": 1,
+                    "kind": "sonarr",
+                    "title": "Severance",
+                    "note": "Updated"
+                })
+                .to_string(),
             ))
             .unwrap(),
         )
@@ -486,4 +547,217 @@ async fn request_update_preserves_omitted_status() {
     let updated = response_json(update).await;
     assert_eq!(updated["status"], "requested");
     assert_eq!(updated["note"], "Updated");
+}
+
+#[tokio::test]
+async fn request_history_and_service_kind_guards() {
+    let app = test_app().await;
+    let other_app = test_app().await;
+    let history = request_history(&app).await;
+    let other_history = request_history(&other_app).await;
+    assert_ne!(history, other_history);
+
+    let service_id = create_service(&app, "Radarr", "radarr").await;
+    let created = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/request")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "historyId": history,
+                    "kind": "radarr",
+                    "title": "History",
+                    "serviceId": service_id
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let missing_history = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/request")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({"kind": "radarr", "title": "No history"}).to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_history.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(missing_history).await;
+    assert_eq!(errors[0]["propertyName"], "historyId");
+
+    let wrong_history_create = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/request")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "historyId": "wrong-history",
+                    "kind": "radarr",
+                    "title": "Wrong history"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_history_create.status(), StatusCode::CONFLICT);
+
+    let wrong_history_update = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/request/1")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "historyId": "wrong-history",
+                    "version": 1,
+                    "kind": "radarr",
+                    "title": "Changed"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_history_update.status(), StatusCode::CONFLICT);
+
+    let wrong_history_delete = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/v1/request/1?version=1&historyId=wrong-history"),
+            )
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_history_delete.status(), StatusCode::CONFLICT);
+
+    let kind_change = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/service/{service_id}"))
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(json!({"kind": "sonarr"}).to_string()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kind_change.status(), StatusCode::CONFLICT);
+
+    let service = app
+        .clone()
+        .oneshot(
+            authed(Request::builder().uri(format!("/api/v1/service/{service_id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(service.status(), StatusCode::OK);
+    assert_eq!(response_json(service).await["kind"], "radarr");
+
+    let unlink = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/request/1")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "historyId": history,
+                    "version": 1,
+                    "kind": "radarr",
+                    "title": "History"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlink.status(), StatusCode::ACCEPTED);
+    let unlinked = response_json(unlink).await;
+    assert_eq!(unlinked["version"], 2);
+    assert!(unlinked["serviceId"].is_null());
+
+    let kind_change = app
+        .clone()
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/service/{service_id}"))
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(json!({"kind": "sonarr"}).to_string()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kind_change.status(), StatusCode::ACCEPTED);
+
+    let wrong_kind_link = app
+        .oneshot(
+            authed(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/request/1")
+                    .header(header::CONTENT_TYPE, "application/json"),
+            )
+            .body(Body::from(
+                json!({
+                    "historyId": history,
+                    "version": 2,
+                    "kind": "radarr",
+                    "title": "History",
+                    "serviceId": service_id
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_kind_link.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(wrong_kind_link).await;
+    assert_eq!(errors[0]["propertyName"], "serviceId");
 }

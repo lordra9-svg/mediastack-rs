@@ -65,6 +65,14 @@ impl From<RepositoryError> for ServiceError {
         match error {
             RepositoryError::NotFound => Self::NotFound("record not found".to_string()),
             RepositoryError::Conflict => Self::Conflict("record already exists".to_string()),
+            RepositoryError::InvalidServiceLink => Self::Validation(vec![ValidationError::new(
+                "serviceId",
+                "Selected service was not found or its kind no longer matches; reload and try again",
+            )]),
+            RepositoryError::ServiceKindInUse => Self::Conflict(
+                "service kind cannot be changed while linked requests use it; unlink those requests first"
+                    .to_string(),
+            ),
             RepositoryError::Internal(error) => Self::Internal(error),
         }
     }
