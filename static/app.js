@@ -100,7 +100,17 @@
     if (generation !== authGeneration) return false;
     const status = await refreshAuthStatus(generation);
     if (generation !== authGeneration) return false;
-    return Boolean(status.authenticated) && Number(status.authRevision || 0) === revision;
+    const statusRevision = Number(status.authRevision || 0);
+    if (!status.authenticated) {
+      if (statusRevision === state.authRevision) {
+        authGeneration += 1;
+        state.authenticated = false;
+        state.setupRequired = Boolean(status.setupRequired);
+        renderAuth();
+      }
+      return false;
+    }
+    return statusRevision === revision;
   }
 
   function safeHttpUrl(value) {
