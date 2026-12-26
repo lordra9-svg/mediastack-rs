@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -150,6 +150,52 @@ async fn mock_slow_movies(State(state): State<SlowState>, headers: HeaderMap) ->
     Json(json!([])).into_response()
 }
 
+#[derive(Clone)]
+struct MockLibraryItemState {
+    expected: &'static str,
+    item: std::sync::Arc<tokio::sync::Mutex<Value>>,
+    last_put: std::sync::Arc<tokio::sync::Mutex<Option<Value>>>,
+}
+
+async fn mock_movie_item(
+    State(state): State<MockLibraryItemState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if header_key(&headers) != Some(state.expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let item = state.item.lock().await;
+    if item.get("id").and_then(Value::as_i64) != Some(id) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    Json(item.clone()).into_response()
+}
+
+async fn mock_movie_item_update(
+    State(state): State<MockLibraryItemState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(payload): Json<Value>,
+) -> Response {
+    if header_key(&headers) != Some(state.expected) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let mut item = state.item.lock().await;
+    if item.get("id").and_then(Value::as_i64) != Some(id) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let Some(monitored) = payload.get("monitored").and_then(Value::as_bool) else {
+        return (StatusCode::BAD_REQUEST, "monitored required").into_response();
+    };
+    if payload.get("title").and_then(Value::as_str).is_none() || payload.get("tmdbId").is_none() {
+        return (StatusCode::BAD_REQUEST, "full resource required").into_response();
+    }
+    *state.last_put.lock().await = Some(payload);
+    item["monitored"] = Value::Bool(monitored);
+    (StatusCode::ACCEPTED, Json(item.clone())).into_response()
+}
+
 #[tokio::test]
 async fn library_admission_budget_rejects_concurrent_overload() {
     let entered = std::sync::Arc::new(tokio::sync::Barrier::new(3));
@@ -251,6 +297,7 @@ async fn system_status_matches_mediastack_resource() {
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["migrationVersion"], 3);
     assert_eq!(body["versionedMutations"], true);
+    assert_eq!(body["libraryItemMutations"], true);
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
 }
 
@@ -1016,6 +1063,207 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
 }
 
 #[tokio::test]
+async fn library_item_detail_and_monitored_update_use_service_version() {
+    let item = std::sync::Arc::new(tokio::sync::Mutex::new(json!({
+        "id": 1,
+        "title": "The Matrix",
+        "year": 1999,
+        "monitored": true,
+        "path": "/movies/The Matrix",
+        "overview": "A hacker learns the truth.",
+        "status": "released",
+        "tmdbId": 603,
+        "minimumAvailability": "released"
+    })));
+    let last_put = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+    let mock_url = start_mock(
+        Router::new()
+            .route(
+                "/api/v3/movie/{id}",
+                get(mock_movie_item).put(mock_movie_item_update),
+            )
+            .with_state(MockLibraryItemState {
+                expected: "secret",
+                item,
+                last_put: last_put.clone(),
+            }),
+    )
+    .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    let service_id = created["id"].as_i64().unwrap();
+    let service_version = created["version"].as_i64().unwrap();
+
+    let detail = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail = response_json(detail).await;
+    assert_eq!(detail["serviceId"], service_id);
+    assert_eq!(detail["serviceVersion"], service_version);
+    assert_eq!(detail["serviceName"], "Radarr");
+    assert_eq!(detail["kind"], "radarr");
+    assert_eq!(detail["remoteId"], 1);
+    assert_eq!(detail["title"], "The Matrix");
+    assert_eq!(detail["year"], 1999);
+    assert_eq!(detail["monitored"], true);
+    assert_eq!(detail["path"], "/movies/The Matrix");
+    assert_eq!(detail["overview"], "A hacker learns the truth.");
+    assert_eq!(detail["status"], "released");
+
+    let missing = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let invalid_remote = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_remote.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(invalid_remote).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "remoteId" && error["errorMessage"] == "Remote id must be positive"
+    }));
+
+    let unsupported = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsupported.status(), StatusCode::CREATED);
+    let unsupported = response_json(unsupported).await;
+    let unsupported_id = unsupported["id"].as_i64().unwrap();
+    let unsupported_detail = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{unsupported_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsupported_detail.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(unsupported_detail).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "serviceId"
+            && error["errorMessage"] == "Service kind does not support library items"
+    }));
+
+    let invalid_update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/library/{service_id}/1")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_update.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(invalid_update).await;
+    let properties: Vec<&str> = errors
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|error| error["propertyName"].as_str())
+        .collect();
+    assert!(properties.contains(&"version"));
+    assert!(properties.contains(&"monitored"));
+
+    let stale = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/library/{service_id}/1")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{},"monitored":false}}"#,
+                    service_version + 1
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(last_put.lock().await.is_none());
+
+    let update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/library/{service_id}/1")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{service_version},"monitored":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        update
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("/api/v1/library/{service_id}/1")
+    );
+    let updated = response_json(update).await;
+    assert_eq!(updated["monitored"], false);
+    assert_eq!(updated["serviceVersion"], service_version);
+    assert_eq!(updated["title"], "The Matrix");
+    assert_eq!(updated["overview"], "A hacker learns the truth.");
+    let put = last_put.lock().await.clone().expect("PUT body");
+    assert_eq!(put["monitored"], false);
+    assert_eq!(put["title"], "The Matrix");
+    assert_eq!(put["tmdbId"], 603);
+    assert_eq!(put["minimumAvailability"], "released");
+}
+
+#[tokio::test]
 async fn ui_assets_are_served_with_security_headers() {
     let app = test_app().await;
     let page = app
@@ -1072,7 +1320,10 @@ async fn ui_assets_are_served_with_security_headers() {
             .starts_with("text/javascript")
     );
     let script = script.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&script).contains("/api/v1/status"));
+    let script = String::from_utf8_lossy(&script);
+    assert!(script.contains("/api/v1/status"));
+    assert!(script.contains("/api/v1/library/"));
+    assert!(script.contains("libraryItemMutations"));
 
     let styles = app
         .oneshot(

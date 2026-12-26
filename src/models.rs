@@ -66,6 +66,22 @@ pub struct LibraryItem {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LibraryDetail {
+    pub service_id: i64,
+    pub service_version: i64,
+    pub service_name: String,
+    pub kind: String,
+    pub remote_id: i64,
+    pub title: String,
+    pub year: Option<i32>,
+    pub monitored: Option<bool>,
+    pub path: Option<String>,
+    pub overview: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LibraryGroup {
     pub service_id: i64,
     pub service_name: String,
@@ -142,6 +158,7 @@ pub struct SystemResource {
     pub authentication: &'static str,
     pub migration_version: i32,
     pub versioned_mutations: bool,
+    pub library_item_mutations: bool,
     pub url_base: &'static str,
     pub runtime_version: &'static str,
     pub runtime_name: &'static str,
