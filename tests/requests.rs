@@ -23,6 +23,53 @@ async fn test_app() -> axum::Router {
     build_app(bootstrap::sqlite_state(pool, Some(API_KEY.to_string()), false).await)
 }
 
+fn session_cookie(response: &axum::response::Response) -> String {
+    response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn setup_cookie(app: &axum::Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    session_cookie(&response)
+}
+
+async fn login_cookie(app: &axum::Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    session_cookie(&response)
+}
+
 async fn response_json(response: axum::response::Response) -> Value {
     let bytes = response
         .into_body()
@@ -153,6 +200,7 @@ async fn requests_create_list_update_and_delete() {
     assert_eq!(list.status(), StatusCode::OK);
     let listed = response_json(list).await;
     assert_eq!(listed["historyId"], history);
+    assert!(listed["sessionId"].is_null());
     let requests = listed["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["title"], "The Matrix");
@@ -871,4 +919,242 @@ async fn repository_enforces_service_link_guards_under_direct_writes() {
     assert_eq!(detached.service_id, None);
     assert_eq!(detached.version, created.version + 1);
     assert_ne!(detached.updated_at, now);
+}
+
+#[tokio::test]
+async fn request_browser_session_must_match_queue_session() {
+    let app = test_app().await;
+    let cookie = setup_cookie(&app).await;
+
+    let queue = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/request")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queue.status(), StatusCode::OK);
+    let queue = response_json(queue).await;
+    let history = queue["historyId"].as_str().unwrap().to_string();
+    let session_id = queue["sessionId"].as_i64().expect("session id");
+    assert!(session_id > 0);
+
+    let status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(response_json(status).await["sessionId"], session_id);
+
+    let missing_session = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/request")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "historyId": history,
+                        "kind": "radarr",
+                        "title": "Missing session"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_session.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(missing_session).await;
+    assert_eq!(errors[0]["propertyName"], "sessionId");
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/request")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "historyId": history,
+                        "sessionId": session_id,
+                        "kind": "radarr",
+                        "title": "Session bound"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let second_cookie = login_cookie(&app).await;
+    let second_queue = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/request")
+                .header(header::COOKIE, &second_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_queue.status(), StatusCode::OK);
+    let second_queue = response_json(second_queue).await;
+    assert_eq!(second_queue["historyId"], history);
+    let second_session_id = second_queue["sessionId"]
+        .as_i64()
+        .expect("second session id");
+    assert_ne!(second_session_id, session_id);
+    let second_status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .header(header::COOKIE, &second_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_status.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(second_status).await["sessionId"],
+        second_session_id
+    );
+
+    let stale_session_update = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/request/1")
+                .header(header::COOKIE, &second_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "historyId": history,
+                        "sessionId": session_id,
+                        "version": 1,
+                        "kind": "radarr",
+                        "title": "Session bound",
+                        "status": "requested"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_session_update.status(), StatusCode::CONFLICT);
+
+    let stale_session_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/request/1?version=1&historyId={history}&sessionId={session_id}"
+                ))
+                .header(header::COOKIE, &second_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_session_delete.status(), StatusCode::CONFLICT);
+
+    let missing_delete_session = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/request/1?version=1&historyId={history}"))
+                .header(header::COOKIE, &second_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_delete_session.status(), StatusCode::BAD_REQUEST);
+
+    let updated = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/request/1")
+                .header(header::COOKIE, &second_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "historyId": history,
+                        "sessionId": second_session_id,
+                        "version": 1,
+                        "kind": "radarr",
+                        "title": "Session bound",
+                        "status": "requested"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(updated).await["version"], 2);
+
+    let logout = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, &second_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+    let third_cookie = login_cookie(&app).await;
+    let stale_after_relogin = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/request/1")
+                .header(header::COOKIE, &third_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "historyId": history,
+                        "sessionId": second_session_id,
+                        "version": 2,
+                        "kind": "radarr",
+                        "title": "Session bound",
+                        "status": "available"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_after_relogin.status(), StatusCode::CONFLICT);
 }

@@ -7,6 +7,7 @@
     authenticated: false,
     setupRequired: false,
     authRevision: 0,
+    sessionId: null,
     view: 'dashboard',
     library: { kind: '', query: '' },
     search: { query: '', limit: '50' },
@@ -105,6 +106,10 @@
     return data;
   }
 
+  function normalizeSessionId(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+
   function fetchAuthStatus() {
     return request('/api/v1/auth/status', 'GET', null, AUTH_STATUS_TIMEOUT_MS);
   }
@@ -143,6 +148,7 @@
         if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
         state.setupRequired = Boolean(status.setupRequired);
         state.authRevision = Number(status.authRevision || 0);
+        state.sessionId = normalizeSessionId(status.sessionId);
         return status;
       }
       const latest = authStatusLatest;
@@ -165,7 +171,7 @@
     }
   }
 
-  async function authStillCurrent(generation, revision) {
+  async function authStillCurrent(generation, revision, expectedSessionId = null) {
     if (generation !== authGeneration) return false;
     const status = await refreshAuthStatus(generation);
     if (generation !== authGeneration) return false;
@@ -179,6 +185,7 @@
       }
       return false;
     }
+    if (expectedSessionId !== null && normalizeSessionId(status.sessionId) !== expectedSessionId) return false;
     return statusRevision === revision;
   }
 
@@ -264,6 +271,7 @@
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
+      state.sessionId = normalizeSessionId(status.sessionId);
       authGeneration += 1;
       if (!state.authenticated) renderAuth();
       else renderShell();
@@ -618,6 +626,7 @@
     let editingVersion = null;
     let formSession = 0;
     let panelRevision = state.authRevision;
+    let panelSessionId = null;
     let panelHistoryId = null;
     let panelEpoch = 0;
     let refreshGeneration = 0;
@@ -650,9 +659,12 @@
     };
 
     const payload = () => {
-      if (!panelHistoryId) throw new Error('Request queue is still loading; try again.');
+      if (!panelHistoryId || panelSessionId === null) {
+        throw new Error('Request queue is still loading; try again.');
+      }
       const data = {
         historyId: panelHistoryId,
+        sessionId: panelSessionId,
         kind: kind.value,
         title: title.value.trim(),
         status: status.value,
@@ -701,7 +713,11 @@
       status.value = item.status;
       note.value = item.note || '';
       updateServiceOptions();
-      service.value = item.serviceId === null || item.serviceId === undefined ? '' : String(item.serviceId);
+      const linkedId = item.serviceId === null || item.serviceId === undefined ? '' : String(item.serviceId);
+      if (linkedId && !services.some((entry) => String(entry.id) === linkedId)) {
+        service.append(h('option', { value: linkedId }, 'Service #' + linkedId + ' (not in list)'));
+      }
+      service.value = linkedId;
       submitButton.textContent = 'Save changes';
       cancelButton.hidden = false;
       formMessage.replaceChildren();
@@ -738,9 +754,12 @@
               const generation = authGeneration;
               const epoch = panelEpoch;
               const history = panelHistoryId;
+              const expectedSession = panelSessionId;
               message.replaceChildren();
               try {
-                if (!history) throw new Error('Request queue is still loading; try again.');
+                if (!history || expectedSession === null) {
+                  throw new Error('Request queue is still loading; try again.');
+                }
                 if (item.remoteId !== null && item.remoteId !== undefined
                   && (!Number.isSafeInteger(item.remoteId) || item.remoteId <= 0)) {
                   throw new Error('This request has a remote id that cannot be represented safely in the browser; update its status through the API.');
@@ -748,9 +767,11 @@
                 await requireVersionedMutations();
                 if (!stillActive(generation, epoch)) return;
                 if (!(await ensurePanelSession(generation, epoch))) return;
-                if (!stillActive(generation, epoch) || panelHistoryId !== history) return;
+                if (!stillActive(generation, epoch) || panelHistoryId !== history
+                  || panelSessionId !== expectedSession) return;
                 await request('/api/v1/request/' + item.id, 'PUT', {
                   historyId: history,
+                  sessionId: expectedSession,
                   version: item.version,
                   kind: item.kind,
                   title: item.title,
@@ -775,16 +796,21 @@
             const generation = authGeneration;
             const epoch = panelEpoch;
             const history = panelHistoryId;
+            const expectedSession = panelSessionId;
             message.replaceChildren();
             try {
-              if (!history) throw new Error('Request queue is still loading; try again.');
+              if (!history || expectedSession === null) {
+                throw new Error('Request queue is still loading; try again.');
+              }
               await requireVersionedMutations();
               if (!stillActive(generation, epoch)) return;
               if (!(await ensurePanelSession(generation, epoch))) return;
-              if (!stillActive(generation, epoch) || panelHistoryId !== history) return;
+              if (!stillActive(generation, epoch) || panelHistoryId !== history
+                || panelSessionId !== expectedSession) return;
               const params = new URLSearchParams();
               if (item.version !== undefined) params.set('version', item.version);
               params.set('historyId', history);
+              params.set('sessionId', expectedSession);
               await request('/api/v1/request/' + item.id + '?' + params.toString(), 'DELETE');
               if (!stillActive(generation, epoch)) return;
               if (editingId === item.id) resetForm();
@@ -809,9 +835,10 @@
       })));
     };
 
-    const invalidateForRevision = () => {
+    const invalidateForAuthChange = () => {
       panelEpoch += 1;
       panelRevision = state.authRevision;
+      panelSessionId = null;
       resetForm();
       message.replaceChildren(renderError('Your session changed in another tab; the request panel was reloaded.'));
       list.replaceChildren(h('p', { class: 'muted' }, 'Reloading requests…'));
@@ -820,14 +847,16 @@
 
     const ensurePanelSession = async (generation, epoch) => {
       if (!stillActive(generation, epoch)) return false;
-      if (!(await authStillCurrent(generation, panelRevision))) {
+      if (!(await authStillCurrent(generation, panelRevision, panelSessionId))) {
         if (generation === authGeneration && epoch === panelEpoch && panelCurrent()
-          && state.authenticated && state.authRevision !== panelRevision) {
-          invalidateForRevision();
+          && state.authenticated
+          && (state.authRevision !== panelRevision || state.sessionId !== panelSessionId)) {
+          invalidateForAuthChange();
         }
         return false;
       }
-      return stillActive(generation, epoch) && state.authRevision === panelRevision;
+      return stillActive(generation, epoch)
+        && state.authRevision === panelRevision && state.sessionId === panelSessionId;
     };
 
     const refresh = async () => {
@@ -841,7 +870,7 @@
         ]);
         if (!panelCurrent() || generation !== refreshGeneration) return;
         if (state.authRevision !== revision) {
-          invalidateForRevision();
+          invalidateForAuthChange();
           return;
         }
         const historyId = queue && typeof queue.historyId === 'string' ? queue.historyId : '';
@@ -849,14 +878,26 @@
           list.replaceChildren(renderError('Request queue response is missing its history id.'));
           return;
         }
+        const sessionId = normalizeSessionId(queue.sessionId);
+        if (sessionId === null) {
+          list.replaceChildren(renderError('Request queue response is missing its session id.'));
+          return;
+        }
         const historyChanged = panelHistoryId !== null && panelHistoryId !== historyId;
+        const sessionChanged = panelSessionId !== null && panelSessionId !== sessionId;
         panelHistoryId = historyId;
+        panelSessionId = sessionId;
         services = serviceList;
         updateServiceOptions();
-        if (historyChanged) {
+        if (historyChanged || sessionChanged) {
           panelEpoch += 1;
           resetForm();
-          message.replaceChildren(renderError('The request queue history changed; the list was reloaded.'));
+          const reason = sessionChanged && historyChanged
+            ? 'The browser session and request queue history changed'
+            : sessionChanged
+              ? 'Your browser session changed'
+              : 'The request queue history changed';
+          message.replaceChildren(renderError(reason + '; the list was reloaded.'));
         }
         renderList(Array.isArray(queue.requests) ? queue.requests : []);
       } catch (error) {
@@ -880,7 +921,7 @@
           if (formSession !== session || !stillActive(generation, epoch)) return;
           if (!(await ensurePanelSession(generation, epoch))) return;
           if (formSession !== session || !stillActive(generation, epoch)) return;
-          if (panelHistoryId !== submitted.historyId) return;
+          if (panelHistoryId !== submitted.historyId || panelSessionId !== submitted.sessionId) return;
           if (editing !== null) {
             await request('/api/v1/request/' + editing, 'PUT', submitted);
           } else {

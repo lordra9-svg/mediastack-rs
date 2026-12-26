@@ -25,12 +25,19 @@ pub struct AuthUser {
     pub username: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct AuthenticatedSession {
+    pub session_id: i64,
+    pub user: AuthUser,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatus {
     pub setup_required: bool,
     pub authenticated: bool,
     pub auth_revision: i64,
+    pub session_id: Option<i64>,
 }
 
 pub struct AuthService {
@@ -66,16 +73,19 @@ impl AuthService {
 
     pub async fn status(&self, token: Option<&str>) -> Result<AuthStatus, ServiceError> {
         let setup_required = self.repository.count_users().await? == 0;
-        let authenticated = match token {
-            Some(token) => self.authenticate(token).await?.is_some(),
-            None => false,
+        let session = match token {
+            Some(token) => self.authenticate_session(token).await?,
+            None => None,
         };
+        let authenticated = session.is_some();
+        let session_id = session.map(|session| session.session_id);
         let auth_revision = self.auth_revision().await?;
 
         Ok(AuthStatus {
             setup_required,
             authenticated,
             auth_revision,
+            session_id,
         })
     }
 
@@ -134,17 +144,30 @@ impl AuthService {
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Option<AuthUser>, ServiceError> {
+        Ok(self
+            .authenticate_session(token)
+            .await?
+            .map(|session| session.user))
+    }
+
+    pub async fn authenticate_session(
+        &self,
+        token: &str,
+    ) -> Result<Option<AuthenticatedSession>, ServiceError> {
         if token.is_empty() {
             return Ok(None);
         }
 
         let now = now_rfc3339();
-        let user = self
+        let session = self
             .repository
-            .find_user_by_session(&hash_token(token), &now)
+            .find_session_by_token_hash(&hash_token(token), &now)
             .await?;
 
-        Ok(user.map(AuthUser::from))
+        Ok(session.map(|session| AuthenticatedSession {
+            session_id: session.session_id,
+            user: session.user.into(),
+        }))
     }
 
     pub async fn logout(&self, token: &str) -> Result<bool, ServiceError> {

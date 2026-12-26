@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::map_sqlx;
-use super::rows::UserRow;
+use super::rows::{SessionUserRow, UserRow};
 use crate::repositories::RepositoryError;
-use crate::repositories::auth::{AUTH_REVISION_SETTING, AuthRepository, NewUser, UserRecord};
+use crate::repositories::auth::{
+    AUTH_REVISION_SETTING, AuthRepository, NewUser, SessionRecord, UserRecord,
+};
 
 pub struct SqliteAuthRepository {
     pool: SqlitePool,
@@ -93,13 +95,13 @@ impl AuthRepository for SqliteAuthRepository {
         Ok(())
     }
 
-    async fn find_user_by_session(
+    async fn find_session_by_token_hash(
         &self,
         token_hash: &str,
         now: &str,
-    ) -> Result<Option<UserRecord>, RepositoryError> {
-        let row = sqlx::query_as::<_, UserRow>(
-            "SELECT u.id, u.identifier, u.username, u.password_hash
+    ) -> Result<Option<SessionRecord>, RepositoryError> {
+        let row = sqlx::query_as::<_, SessionUserRow>(
+            "SELECT s.id AS session_id, u.id, u.identifier, u.username, u.password_hash
              FROM sessions s
              JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.expires_at > ?",
@@ -110,7 +112,15 @@ impl AuthRepository for SqliteAuthRepository {
         .await
         .map_err(map_sqlx)?;
 
-        Ok(row.map(UserRecord::from))
+        Ok(row.map(|row| SessionRecord {
+            session_id: row.session_id,
+            user: UserRecord {
+                id: row.id,
+                identifier: row.identifier,
+                username: row.username,
+                password_hash: row.password_hash,
+            },
+        }))
     }
 
     async fn delete_all_sessions_and_set_revision(

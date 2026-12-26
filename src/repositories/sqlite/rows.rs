@@ -11,6 +11,15 @@ pub struct UserRow {
 }
 
 #[derive(FromRow)]
+pub struct SessionUserRow {
+    pub session_id: i64,
+    pub id: i64,
+    pub identifier: String,
+    pub username: String,
+    pub password_hash: String,
+}
+
+#[derive(FromRow)]
 pub struct ServiceRow {
     pub id: i64,
     pub version: i64,

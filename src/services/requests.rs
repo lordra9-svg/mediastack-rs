@@ -40,11 +40,12 @@ impl RequestService {
         }
     }
 
-    pub async fn list(&self) -> Result<RequestQueue, ServiceError> {
+    pub async fn list(&self, session_id: Option<i64>) -> Result<RequestQueue, ServiceError> {
         let history_id = self.repository.history_id().await?;
         let requests = self.repository.list().await?;
         Ok(RequestQueue {
             history_id,
+            session_id,
             requests,
         })
     }

@@ -1113,6 +1113,7 @@ async fn auth_setup_login_and_protected_routes() {
     let status = response_json(status_response).await;
     assert_eq!(status["setupRequired"], true);
     assert_eq!(status["authRevision"], 0);
+    assert!(status["sessionId"].is_null());
 
     let unauthorized = app
         .clone()
@@ -1253,6 +1254,7 @@ async fn auth_setup_login_and_protected_routes() {
     let status_after_invalid_logout = response_json(status_after_invalid_logout).await;
     assert_eq!(status_after_invalid_logout["authenticated"], true);
     assert_eq!(status_after_invalid_logout["authRevision"], 0);
+    assert!(status_after_invalid_logout["sessionId"].as_i64().unwrap() > 0);
 
     let logout_response = app
         .clone()

@@ -2,7 +2,7 @@ pub mod auth;
 pub mod registry;
 pub mod requests;
 
-pub use auth::{AuthService, AuthStatus, AuthUser};
+pub use auth::{AuthService, AuthStatus, AuthUser, AuthenticatedSession};
 pub use registry::ServiceRegistry;
 pub use requests::{RequestInput, RequestService};
 

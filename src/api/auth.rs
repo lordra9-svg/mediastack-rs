@@ -11,6 +11,12 @@ use crate::services::{AuthStatus, AuthUser, ServiceError};
 
 pub const API_KEY_HEADER: &str = "x-api-key";
 
+#[derive(Debug, Clone)]
+pub enum AuthPrincipal {
+    Session { session_id: i64 },
+    ApiKey,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Credentials {
     pub username: String,
@@ -114,7 +120,10 @@ pub async fn require_auth(
         .and_then(|value| value.to_str().ok())
     {
         match state.auth.authenticate_api_key(api_key).await {
-            Ok(true) => return next.run(request).await,
+            Ok(true) => {
+                request.extensions_mut().insert(AuthPrincipal::ApiKey);
+                return next.run(request).await;
+            }
             Ok(false) => {}
             Err(error) => return ApiError::from(error).into_response(),
         }
@@ -125,9 +134,12 @@ pub async fn require_auth(
         Err(error) => return ApiError::from(error).into_response(),
     };
     if let Some(token) = cookie_token(request.headers(), revision) {
-        match state.auth.authenticate(&token).await {
-            Ok(Some(user)) => {
-                request.extensions_mut().insert(user);
+        match state.auth.authenticate_session(&token).await {
+            Ok(Some(session)) => {
+                request.extensions_mut().insert(AuthPrincipal::Session {
+                    session_id: session.session_id,
+                });
+                request.extensions_mut().insert(session.user);
                 return next.run(request).await;
             }
             Ok(None) => {}

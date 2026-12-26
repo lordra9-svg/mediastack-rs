@@ -38,6 +38,7 @@ pub struct MediaRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RequestQueue {
     pub history_id: String,
+    pub session_id: Option<i64>,
     pub requests: Vec<MediaRequest>,
 }
 
