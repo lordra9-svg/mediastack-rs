@@ -7,6 +7,7 @@ use crate::services::ServiceRegistry;
 #[serde(rename_all = "camelCase")]
 pub struct ServiceResource {
     pub id: i64,
+    pub version: i64,
     pub name: String,
     pub kind: String,
     pub base_url: String,
@@ -20,6 +21,7 @@ impl ServiceResource {
     pub fn from_service(service: &ManagedService) -> Self {
         Self {
             id: service.id,
+            version: service.version,
             name: service.name.clone(),
             kind: service.kind.clone(),
             base_url: service.base_url.clone(),

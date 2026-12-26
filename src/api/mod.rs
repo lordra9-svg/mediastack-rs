@@ -4,6 +4,7 @@ pub mod dto;
 pub mod service_resource;
 pub mod services;
 pub mod system;
+pub mod ui;
 
 use axum::Router;
 use axum::routing::{get, post};

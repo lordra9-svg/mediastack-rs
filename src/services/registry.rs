@@ -26,6 +26,8 @@ const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowl
 
 #[derive(Debug, Clone, Default)]
 pub struct ServiceInput {
+    pub id: Option<i64>,
+    pub version: Option<i64>,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub base_url: Option<String>,
@@ -100,6 +102,19 @@ impl ServiceRegistry {
         input: ServiceInput,
     ) -> Result<ManagedService, ServiceError> {
         let existing = self.get(id).await?;
+        if let Some(expected_version) = input.version {
+            if expected_version <= 0 {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "version",
+                    "Version must be positive",
+                )]));
+            }
+            if expected_version != existing.version {
+                return Err(ServiceError::Conflict(
+                    "service was changed by another request; reload and try again".to_string(),
+                ));
+            }
+        }
         let base_url = match input.base_url {
             Some(value) => value,
             None => existing.base_url.clone(),
@@ -119,6 +134,8 @@ impl ServiceRegistry {
             None => existing.api_key.clone(),
         };
         let resolved = ServiceInput {
+            id: None,
+            version: None,
             name: input.name.or(Some(existing.name)),
             kind: input.kind.or(Some(existing.kind)),
             base_url: Some(base_url),
@@ -156,7 +173,31 @@ impl ServiceRegistry {
         }
     }
 
-    pub async fn delete(&self, id: i64) -> Result<(), ServiceError> {
+    pub async fn delete(&self, id: i64, expected_version: Option<i64>) -> Result<(), ServiceError> {
+        if let Some(expected_version) = expected_version {
+            if expected_version <= 0 {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "version",
+                    "Version must be positive",
+                )]));
+            }
+            if self
+                .repository
+                .delete_if_version(id, expected_version)
+                .await?
+            {
+                return Ok(());
+            }
+            if self.repository.get(id).await?.is_some() {
+                return Err(ServiceError::Conflict(
+                    "service was changed by another request; reload and try again".to_string(),
+                ));
+            }
+            return Err(ServiceError::NotFound(format!(
+                "service {id} was not found"
+            )));
+        }
+
         if self.repository.delete(id).await? {
             Ok(())
         } else {
@@ -170,7 +211,83 @@ impl ServiceRegistry {
         &self,
         input: ServiceInput,
     ) -> Result<ServiceTestResult, ServiceError> {
-        let fields = validate_create(input)?;
+        let existing_id = input.id;
+        let existing = match existing_id {
+            Some(id) => Some(self.get(id).await?),
+            None => None,
+        };
+        let existing_version = existing.as_ref().map(|service| service.version);
+        let key_supplied = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+        let borrowed_key = existing.is_some() && !key_supplied;
+        let resolved = if let Some(existing) = existing {
+            if let Some(expected_version) = input.version {
+                if expected_version <= 0 {
+                    return Err(ServiceError::Validation(vec![ValidationError::new(
+                        "version",
+                        "Version must be positive",
+                    )]));
+                }
+                if expected_version != existing.version {
+                    return Err(ServiceError::Conflict(
+                        "service was changed by another request; reload and test again".to_string(),
+                    ));
+                }
+            }
+            if !existing.enable && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key to test a disabled service",
+                )]));
+            }
+            let base_url = match input.base_url {
+                Some(value) => value,
+                None => existing.base_url.clone(),
+            };
+            let destination_changed = match client::normalize_base_url(&base_url) {
+                Ok(value) => value != existing.base_url,
+                Err(_) => false,
+            };
+            if destination_changed && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key again when changing the base URL",
+                )]));
+            }
+            let kind_changed = input.kind.as_deref().is_some_and(|raw| {
+                SERVICE_KINDS
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(raw.trim()))
+                    .is_some_and(|kind| *kind != existing.kind.as_str())
+            });
+            if kind_changed && !key_supplied {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "apiKey",
+                    "Enter the API key to test a different service kind",
+                )]));
+            }
+            let api_key = match input.api_key {
+                Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+                Some(value) if !value.trim().is_empty() => value,
+                _ => existing.api_key.clone(),
+            };
+            ServiceInput {
+                id: None,
+                version: None,
+                name: input.name.or(Some(existing.name)),
+                kind: input.kind.or(Some(existing.kind)),
+                base_url: Some(base_url),
+                api_key: Some(api_key),
+                enable: input.enable.or(Some(existing.enable)),
+                priority: input.priority.or(Some(existing.priority)),
+            }
+        } else {
+            input
+        };
+        let fields = validate_create(resolved)?;
         let service = ManagedService {
             id: 0,
             version: 0,
@@ -194,6 +311,20 @@ impl ServiceRegistry {
                     ));
                 }
             };
+
+        if let (Some(id), Some(version)) = (existing_id, existing_version) {
+            let current = self.get(id).await?;
+            if current.version != version {
+                return Err(ServiceError::Conflict(
+                    "service was changed while waiting to test; reload and try again".to_string(),
+                ));
+            }
+            if borrowed_key && !current.enable {
+                return Err(ServiceError::Conflict(
+                    "service was disabled while waiting to test; reload and try again".to_string(),
+                ));
+            }
+        }
 
         match client::fetch_status(
             &self.client,
@@ -880,6 +1011,8 @@ mod tests {
     #[test]
     fn validates_service_inputs() {
         let valid = validate_create(ServiceInput {
+            id: None,
+            version: None,
             name: Some(" Radarr ".to_string()),
             kind: Some("Radarr".to_string()),
             base_url: Some("http://localhost:7878/".to_string()),
@@ -896,6 +1029,8 @@ mod tests {
         assert_eq!(valid.priority, 5);
 
         let invalid = validate_create(ServiceInput {
+            id: None,
+            version: None,
             name: Some(" ".to_string()),
             kind: Some("unknown".to_string()),
             base_url: Some("http://user:pass@example.test".to_string()),

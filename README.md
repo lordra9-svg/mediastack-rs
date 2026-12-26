@@ -4,13 +4,17 @@ A unified self-hosted media-stack control plane for the Rust *arr applications
 (`radarr-rs`, `sonarr-rs`, `lidarr-rs`, `readarr-rs`, and `prowlarr-rs`).
 The project is MIT licensed and clean-room.
 
+A built-in web control panel is served at `/` (static HTML/CSS/JS with a strict
+self-only Content-Security-Policy). It supports setup/login, service health,
+unified library browsing, release search, and service management.
+
 The public API lives under `/api/v1`:
 
 - `GET /health`
-- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
+- First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`; `status` returns `authRevision`, `setup`/`login` accept an optional `authRevision` and reject stale attempts with 409, and `logout` atomically revokes all sessions and advances the revision. Session cookies are revision-scoped (`mediastack_session_r<revision>`), so a delayed response from an older revision cannot overwrite a newer sign-in cookie; logout clears only the cookie for the revision it revoked and rejects cross-origin browser requests.
 - `GET /api/v1/system/status`
-- Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}`
-- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint
+- Managed service registry: `GET/POST /api/v1/service`, `GET/PUT/DELETE /api/v1/service/{id}` (`DELETE` accepts an optional optimistic `version` query parameter)
+- `POST /api/v1/service/test` validates configuration and checks the remote native system-status endpoint; when `id` is supplied, a blank or masked `apiKey` tests with the stored key only for an enabled service and only when the optional `version` still matches (unless `baseUrl` changes, which requires an explicit key), and the row is rechecked after queueing before the probe is sent
 - `GET /api/v1/status` aggregates health/version status from enabled services
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
@@ -30,6 +34,24 @@ preserves the stored key on update; changing `baseUrl` requires entering the API
 key again. Outbound requests send `X-Api-Key` (never the key in a URL), disable
 automatic `Referer`, follow only same-origin redirects, enforce timeouts, and
 bound response bodies (1 MiB for status, 8 MiB for search).
+
+## Web panel transport security
+
+Do not enter credentials in the built-in panel over plain HTTP on an untrusted
+network: setup/login passwords, session cookies, and managed-service API keys
+are sent with the request and can be observed in transit. Put MediaStack behind
+an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
+panel over HTTPS. The reverse proxy must preserve the browser-facing `Host`
+header (including any non-default port, for example with nginx
+`proxy_set_header Host $http_host;`): logout compares `Origin` with `Host` and
+returns 403 if the proxy rewrites `Host` to the backend authority. Verify sign
+out through the proxy after changing its configuration. The panel refuses to
+load over plain HTTP on a non-loopback
+host and makes no API requests there; localhost HTTP remains available for local
+development. A browser may still attach an existing session cookie to the
+initial page request over plain HTTP, so use HTTPS with
+`MEDIASTACK_RS_SECURE_COOKIES=true` and revoke existing sessions if a cookie may
+have been sent over plain HTTP.
 
 ## Run
 
@@ -80,7 +102,12 @@ server and take a verified backup of the SQLite database. To restore an earlier
 binary, stop the server, restore the verified pre-upgrade backup, and start the
 earlier binary. Because a snapshot can also restore sessions logged out after
 the backup, invalidate sessions before starting the earlier binary if needed,
-for example with `DELETE FROM sessions;`.
+for example with `DELETE FROM sessions;`. Before rolling back to a binary that
+predates optimistic version checks, drain open browser panels and revoke their
+sessions: older binaries ignore submitted `version` fields and can accept stale
+form writes over newer changes. Panels check `versionedMutations` in
+`/api/v1/system/status` before writes and refuse to mutate a server that does
+not advertise it, but draining remains the safe procedure.
 
 ## Static musl build
 

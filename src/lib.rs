@@ -22,6 +22,12 @@ pub fn build_app(state: AppState) -> Router {
     ));
 
     Router::new()
+        .route("/", axum::routing::get(api::ui::index))
+        .route("/assets/app.js", axum::routing::get(api::ui::app_js))
+        .route(
+            "/assets/styles.css",
+            axum::routing::get(api::ui::styles_css),
+        )
         .route("/health", axum::routing::get(api::system::health))
         .nest("/api/v1", api::public_router().merge(protected))
         .layer(TraceLayer::new_for_http())

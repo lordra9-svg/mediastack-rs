@@ -112,4 +112,15 @@ impl ServiceRepository for SqliteServiceRepository {
 
         Ok(result.rows_affected() > 0)
     }
+
+    async fn delete_if_version(&self, id: i64, version: i64) -> Result<bool, RepositoryError> {
+        let result = sqlx::query("DELETE FROM services WHERE id = ? AND version = ?")
+            .bind(id)
+            .bind(version)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+
+        Ok(result.rows_affected() > 0)
+    }
 }

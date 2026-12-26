@@ -250,6 +250,7 @@ async fn system_status_matches_mediastack_resource() {
     assert_eq!(body["authentication"], "forms");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["migrationVersion"], 2);
+    assert_eq!(body["versionedMutations"], true);
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
 }
 
@@ -279,6 +280,7 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
     let bytes = create.into_body().collect().await.unwrap().to_bytes();
     assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
     let service: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(service["version"], 1);
     assert_eq!(service["name"], "Radarr");
     assert_eq!(service["kind"], "radarr");
     assert_eq!(service["baseUrl"], "http://127.0.0.1:7878");
@@ -321,9 +323,36 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
         .unwrap();
     assert_eq!(rename.status(), StatusCode::ACCEPTED);
     let renamed = response_json(rename).await;
+    assert_eq!(renamed["version"], 2);
     assert_eq!(renamed["name"], "Radarr Main");
     assert_eq!(renamed["priority"], 1);
     assert_eq!(renamed["apiKey"], "********");
+
+    let stale = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"version":1,"name":"Stale","kind":"prowlarr","priority":9}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    let invalid_version = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"version":0,"name":"Invalid"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_version.status(), StatusCode::BAD_REQUEST);
 
     let moved_without_key = app
         .clone()
@@ -365,6 +394,7 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
         .to_bytes();
     assert!(!String::from_utf8_lossy(&bytes).contains("new-secret"));
     let moved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(moved["version"], 3);
     assert_eq!(moved["baseUrl"], "http://127.0.0.1:7879");
     assert_eq!(moved["apiKey"], "********");
 
@@ -381,12 +411,40 @@ async fn service_crud_masks_keys_and_requires_rekey_on_destination_change() {
     assert_eq!(list.status(), StatusCode::OK);
     assert_eq!(response_json(list).await.as_array().unwrap().len(), 1);
 
+    let stale_delete = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=2"
+            )))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_delete.status(), StatusCode::CONFLICT);
+
+    let invalid_delete_version = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=0"
+            )))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_delete_version.status(), StatusCode::BAD_REQUEST);
+
     let delete = app
         .clone()
         .oneshot(
-            authed(Request::delete(format!("/api/v1/service/{service_id}")))
-                .body(Body::empty())
-                .unwrap(),
+            authed(Request::delete(format!(
+                "/api/v1/service/{service_id}?version=3"
+            )))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -522,6 +580,121 @@ async fn status_aggregates_healthy_and_unhealthy_services() {
     assert_eq!(tested["tested"], true);
     assert_eq!(tested["appName"], "Radarr");
     assert_eq!(tested["migrationVersion"], 3);
+
+    let test_stored_key = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{good_id},"version":1,"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_stored_key.status(), StatusCode::OK);
+    assert_eq!(response_json(test_stored_key).await["appName"], "Radarr");
+
+    let test_stored_key_kind = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{good_id},"version":1,"name":"Radarr","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_stored_key_kind.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(test_stored_key_kind).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key to test a different service kind"
+    }));
+
+    let test_stale_version = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{good_id},"version":99,"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_stale_version.status(), StatusCode::CONFLICT);
+
+    let disabled_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr Disabled","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret","enable":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_create.status(), StatusCode::CREATED);
+    let disabled_id = response_json(disabled_create).await["id"].as_i64().unwrap();
+
+    let test_disabled_stored = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{disabled_id},"name":"Radarr Disabled","kind":"radarr","baseUrl":"{mock_url}","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_disabled_stored.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(test_disabled_stored).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key to test a disabled service"
+    }));
+
+    let test_disabled_explicit = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{disabled_id},"name":"Radarr Disabled","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_disabled_explicit.status(), StatusCode::OK);
+
+    let test_stored_key_moved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"id":{good_id},"name":"Radarr","kind":"radarr","baseUrl":"http://127.0.0.1:1","apiKey":"********"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_stored_key_moved.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(test_stored_key_moved).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
 
     let test_bad_key = app
         .oneshot(
@@ -843,6 +1016,86 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
 }
 
 #[tokio::test]
+async fn ui_assets_are_served_with_security_headers() {
+    let app = test_app().await;
+    let page = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(
+        page.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(
+        page.headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("default-src 'self'")
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let html = page.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&html).contains("MediaStack"));
+
+    let script = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::OK);
+    assert!(
+        script
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    let script = script.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&script).contains("/api/v1/status"));
+
+    let styles = app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/styles.css")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(styles.status(), StatusCode::OK);
+    assert!(
+        styles
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+}
+
+#[tokio::test]
 async fn auth_setup_login_and_protected_routes() {
     let app = test_app().await;
 
@@ -857,7 +1110,9 @@ async fn auth_setup_login_and_protected_routes() {
         .await
         .unwrap();
     assert_eq!(status_response.status(), StatusCode::OK);
-    assert_eq!(response_json(status_response).await["setupRequired"], true);
+    let status = response_json(status_response).await;
+    assert_eq!(status["setupRequired"], true);
+    assert_eq!(status["authRevision"], 0);
 
     let unauthorized = app
         .clone()
@@ -962,6 +1217,42 @@ async fn auth_setup_login_and_protected_routes() {
         .await
         .unwrap();
     assert_eq!(login_response.status(), StatusCode::OK);
+    let login_cookie = login_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("login session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let invalid_logout = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, "mediastack_session_r0=not-a-real-session")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_logout.status(), StatusCode::NO_CONTENT);
+    let status_after_invalid_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_after_invalid_logout = response_json(status_after_invalid_logout).await;
+    assert_eq!(status_after_invalid_logout["authenticated"], true);
+    assert_eq!(status_after_invalid_logout["authRevision"], 0);
 
     let logout_response = app
         .clone()
@@ -974,6 +1265,14 @@ async fn auth_setup_login_and_protected_routes() {
         .await
         .unwrap();
     assert_eq!(logout_response.status(), StatusCode::NO_CONTENT);
+    let cleared = logout_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("clear old revision cookie")
+        .to_str()
+        .unwrap();
+    assert!(cleared.starts_with("mediastack_session_r0=;"));
+    assert!(cleared.contains("Max-Age=0"));
 
     let after_logout = app
         .clone()
@@ -987,6 +1286,139 @@ async fn auth_setup_login_and_protected_routes() {
         .await
         .unwrap();
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    let after_logout_other_session = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &login_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_logout_other_session.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let status_after_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_json(status_after_logout).await["authRevision"], 1);
+
+    let stale_login = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse","authRevision":0}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_login.status(), StatusCode::CONFLICT);
+
+    let fresh_login = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse","authRevision":1}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_login.status(), StatusCode::OK);
+    let fresh_cookie = fresh_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("fresh session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(fresh_cookie.starts_with("mediastack_session_r1="));
+
+    let fresh_me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &fresh_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_me.status(), StatusCode::OK);
+
+    let both_cookies = format!("{login_cookie}; {fresh_cookie}");
+    let successor_me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, both_cookies)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(successor_me.status(), StatusCode::OK);
+
+    let cross_origin_logout = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, &fresh_cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_logout.status(), StatusCode::FORBIDDEN);
+
+    let same_origin_logout = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout")
+                .header(header::COOKIE, &fresh_cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_logout.status(), StatusCode::NO_CONTENT);
+    let fresh_after_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/me")
+                .header(header::COOKIE, &fresh_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_after_logout.status(), StatusCode::UNAUTHORIZED);
 
     let api_key_response = app
         .oneshot(
