@@ -12,6 +12,12 @@ pub struct UserRecord {
     pub password_hash: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub session_id: i64,
+    pub user: UserRecord,
+}
+
 pub struct NewUser {
     pub identifier: String,
     pub username: String,
@@ -36,11 +42,11 @@ pub trait AuthRepository: Send + Sync {
         expires_at: &str,
         created_at: &str,
     ) -> Result<(), RepositoryError>;
-    async fn find_user_by_session(
+    async fn find_session_by_token_hash(
         &self,
         token_hash: &str,
         now: &str,
-    ) -> Result<Option<UserRecord>, RepositoryError>;
+    ) -> Result<Option<SessionRecord>, RepositoryError>;
     async fn delete_all_sessions_and_set_revision(
         &self,
         revision: i64,

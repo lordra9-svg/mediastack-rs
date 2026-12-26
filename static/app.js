@@ -7,6 +7,7 @@
     authenticated: false,
     setupRequired: false,
     authRevision: 0,
+    sessionId: null,
     view: 'dashboard',
     library: { kind: '', query: '' },
     search: { query: '', limit: '50' },
@@ -19,6 +20,7 @@
   let authAttemptGeneration = 0;
   let authStatusGeneration = 0;
   let authStatusLatest = null;
+  let activeRequestsPanel = null;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -104,6 +106,10 @@
     return data;
   }
 
+  function normalizeSessionId(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+
   function fetchAuthStatus() {
     return request('/api/v1/auth/status', 'GET', null, AUTH_STATUS_TIMEOUT_MS);
   }
@@ -142,6 +148,7 @@
         if (expectedGeneration !== null && expectedGeneration !== authGeneration) return status;
         state.setupRequired = Boolean(status.setupRequired);
         state.authRevision = Number(status.authRevision || 0);
+        state.sessionId = normalizeSessionId(status.sessionId);
         return status;
       }
       const latest = authStatusLatest;
@@ -164,7 +171,7 @@
     }
   }
 
-  async function authStillCurrent(generation, revision) {
+  async function authStillCurrent(generation, revision, expectedSessionId = null) {
     if (generation !== authGeneration) return false;
     const status = await refreshAuthStatus(generation);
     if (generation !== authGeneration) return false;
@@ -178,6 +185,7 @@
       }
       return false;
     }
+    if (expectedSessionId !== null && normalizeSessionId(status.sessionId) !== expectedSessionId) return false;
     return statusRevision === revision;
   }
 
@@ -205,6 +213,7 @@
   }
 
   function renderAuthStatusError(error) {
+    activeRequestsPanel = null;
     const retry = h('button', {
       class: 'primary', type: 'button',
       onclick: () => {
@@ -239,6 +248,7 @@
   }
 
   function renderInsecureTransport() {
+    activeRequestsPanel = null;
     replace(h('div', { class: 'app-shell' },
       transportWarning(),
       h('div', { class: 'panel auth-wrap' },
@@ -261,6 +271,7 @@
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
+      state.sessionId = normalizeSessionId(status.sessionId);
       authGeneration += 1;
       if (!state.authenticated) renderAuth();
       else renderShell();
@@ -270,6 +281,7 @@
   }
 
   function renderSigningOut() {
+    activeRequestsPanel = null;
     replace(h('div', { class: 'app-shell' },
       transportWarning(),
       h('div', { class: 'panel auth-wrap' },
@@ -280,6 +292,7 @@
   }
 
   function renderAuth(initialError = null) {
+    activeRequestsPanel = null;
     if (isInsecureRemote()) {
       renderInsecureTransport();
       return;
@@ -348,6 +361,7 @@
     const views = [
       ['dashboard', 'Dashboard'],
       ['library', 'Library'],
+      ['requests', 'Requests'],
       ['search', 'Search'],
       ['services', 'Services'],
     ];
@@ -416,9 +430,11 @@
   }
 
   function renderView(content) {
+    activeRequestsPanel = null;
     content.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     if (state.view === 'dashboard') loadDashboard(content);
     else if (state.view === 'library') loadLibrary(content);
+    else if (state.view === 'requests') loadRequests(content);
     else if (state.view === 'search') loadSearch(content);
     else loadServices(content);
   }
@@ -580,6 +596,391 @@
     );
     content.replaceChildren(sectionHead('Release search'), form, results);
     if (state.search.query) run();
+  }
+
+  function loadRequests(content) {
+    const panel = {};
+    activeRequestsPanel = panel;
+    const list = h('div');
+    const message = h('div');
+    const formMessage = h('div');
+    const kind = h('select', { id: 'request-kind' }, [
+      ['radarr', 'Movie (Radarr)'], ['sonarr', 'Series (Sonarr)'],
+      ['lidarr', 'Music (Lidarr)'], ['readarr', 'Book (Readarr)'],
+    ].map(([value, label]) => h('option', { value }, label)));
+    const title = h('input', { id: 'request-title', placeholder: 'Title', required: true, maxlength: '200' });
+    const year = h('input', { id: 'request-year', type: 'number', min: '1800', max: '3000', placeholder: 'Optional' });
+    const service = h('select', { id: 'request-service' });
+    const remoteId = h('input', { id: 'request-remote-id', type: 'number', min: '1', placeholder: 'Optional' });
+    const status = h('select', { id: 'request-status' }, [
+      ['wanted', 'Wanted'], ['requested', 'Requested'], ['available', 'Available'],
+    ].map(([value, label]) => h('option', { value }, label)));
+    const note = h('textarea', { id: 'request-note', rows: '2', maxlength: '500', placeholder: 'Optional note' });
+    const submitButton = h('button', { class: 'primary', type: 'submit' }, 'Add request');
+    const cancelButton = h('button', {
+      class: 'ghost', type: 'button', hidden: true,
+      onclick: () => resetForm(),
+    }, 'Cancel');
+    let services = [];
+    let editingId = null;
+    let editingVersion = null;
+    let formSession = 0;
+    let panelRevision = state.authRevision;
+    let panelSessionId = null;
+    let panelHistoryId = null;
+    let panelEpoch = 0;
+    let refreshGeneration = 0;
+    let formLocked = true;
+    let submitting = false;
+
+    const panelCurrent = () => activeRequestsPanel === panel;
+    const stillActive = (generation, epoch) =>
+      generation === authGeneration && epoch === panelEpoch && panelCurrent();
+
+    const syncFormControls = () => {
+      for (const control of [kind, title, year, service, remoteId, status, note]) {
+        control.disabled = formLocked;
+      }
+      submitButton.disabled = formLocked || submitting;
+      cancelButton.disabled = formLocked;
+    };
+    const setFormLocked = (locked) => {
+      formLocked = locked;
+      syncFormControls();
+    };
+
+    const updateServiceOptions = () => {
+      const current = service.value;
+      const matching = services.filter((item) => item.kind === kind.value);
+      service.replaceChildren(
+        h('option', { value: '' }, 'No linked service'),
+        ...matching.map((item) => h('option', { value: String(item.id) }, item.name + ' (' + item.kind + ')'))
+      );
+      service.value = matching.some((item) => String(item.id) === current) ? current : '';
+    };
+    kind.addEventListener('change', updateServiceOptions);
+    updateServiceOptions();
+
+    const parseRemoteId = (raw) => {
+      const value = raw.trim();
+      if (!value) return undefined;
+      if (!/^[0-9]+$/.test(value)) throw new Error('Remote id must be a positive integer.');
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new Error('Remote id must be a positive integer up to 9007199254740991.');
+      }
+      return parsed;
+    };
+
+    const payload = () => {
+      if (!panelHistoryId || panelSessionId === null) {
+        throw new Error('Request queue is still loading; try again.');
+      }
+      const data = {
+        historyId: panelHistoryId,
+        sessionId: panelSessionId,
+        kind: kind.value,
+        title: title.value.trim(),
+        status: status.value,
+      };
+      if (year.value.trim()) data.year = Number(year.value);
+      if (service.value) data.serviceId = Number(service.value);
+      const remote = parseRemoteId(remoteId.value);
+      if (remote !== undefined) data.remoteId = remote;
+      const trimmedNote = note.value.trim();
+      if (trimmedNote) data.note = trimmedNote;
+      if (editingId !== null && editingVersion !== null) data.version = editingVersion;
+      return data;
+    };
+
+    const resetForm = () => {
+      formSession += 1;
+      editingId = null;
+      editingVersion = null;
+      kind.value = 'radarr';
+      title.value = '';
+      year.value = '';
+      remoteId.value = '';
+      status.value = 'wanted';
+      note.value = '';
+      updateServiceOptions();
+      submitButton.textContent = 'Add request';
+      cancelButton.hidden = true;
+      formMessage.replaceChildren();
+    };
+
+    const startEdit = (item) => {
+      if (item.remoteId !== null && item.remoteId !== undefined
+        && (!Number.isSafeInteger(item.remoteId) || item.remoteId <= 0)) {
+        formMessage.replaceChildren(renderError(
+          'This request has a remote id that cannot be represented safely in the browser; unlink or edit it through the API before editing here.'));
+        form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      formSession += 1;
+      editingId = item.id;
+      editingVersion = item.version;
+      kind.value = item.kind;
+      title.value = item.title;
+      year.value = item.year === null || item.year === undefined ? '' : String(item.year);
+      remoteId.value = item.remoteId === null || item.remoteId === undefined ? '' : String(item.remoteId);
+      status.value = item.status;
+      note.value = item.note || '';
+      updateServiceOptions();
+      const linkedId = item.serviceId === null || item.serviceId === undefined ? '' : String(item.serviceId);
+      if (linkedId && !services.some((entry) => String(entry.id) === linkedId)) {
+        service.append(h('option', { value: linkedId }, 'Service #' + linkedId + ' (not in list)'));
+      }
+      service.value = linkedId;
+      submitButton.textContent = 'Save changes';
+      cancelButton.hidden = false;
+      formMessage.replaceChildren();
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+
+    const renderList = (items) => {
+      if (items.length === 0) {
+        list.replaceChildren(h('div', { class: 'empty' }, 'No requests yet. Add a title to start the watchlist.'));
+        return;
+      }
+      list.replaceChildren(h('div', { class: 'list' }, items.map((item) => {
+        const linked = item.serviceId === null || item.serviceId === undefined
+          ? 'No linked service'
+          : ((services.find((entry) => entry.id === item.serviceId) || {}).name || 'Service #' + item.serviceId);
+        const statusClass = item.status === 'available' ? 'good' : item.status === 'requested' ? '' : 'warn';
+        const remoteMeta = item.remoteId === null || item.remoteId === undefined
+          ? null
+          : Number.isSafeInteger(item.remoteId) && item.remoteId > 0
+            ? 'remote id ' + item.remoteId
+            : 'remote id unavailable (unsafe integer)';
+        const meta = [
+          item.year ? String(item.year) : null,
+          linked,
+          remoteMeta,
+        ].filter(Boolean).join(' · ');
+        const actions = [
+          h('button', { class: 'ghost small', type: 'button', onclick: () => startEdit(item) }, 'Edit'),
+        ];
+        if (item.status !== 'available') {
+          actions.push(h('button', {
+            class: 'ghost small', type: 'button',
+            onclick: async () => {
+              const generation = authGeneration;
+              const epoch = panelEpoch;
+              const history = panelHistoryId;
+              const expectedSession = panelSessionId;
+              message.replaceChildren();
+              try {
+                if (!history || expectedSession === null) {
+                  throw new Error('Request queue is still loading; try again.');
+                }
+                if (item.remoteId !== null && item.remoteId !== undefined
+                  && (!Number.isSafeInteger(item.remoteId) || item.remoteId <= 0)) {
+                  throw new Error('This request has a remote id that cannot be represented safely in the browser; update its status through the API.');
+                }
+                await requireVersionedMutations();
+                if (!stillActive(generation, epoch)) return;
+                if (!(await ensurePanelSession(generation, epoch))) return;
+                if (!stillActive(generation, epoch) || panelHistoryId !== history
+                  || panelSessionId !== expectedSession) return;
+                await request('/api/v1/request/' + item.id, 'PUT', {
+                  historyId: history,
+                  sessionId: expectedSession,
+                  version: item.version,
+                  kind: item.kind,
+                  title: item.title,
+                  year: item.year,
+                  serviceId: item.serviceId,
+                  remoteId: item.remoteId,
+                  status: item.status === 'wanted' ? 'requested' : 'available',
+                  note: item.note,
+                });
+                if (!stillActive(generation, epoch)) return;
+                await refresh();
+              } catch (error) {
+                if (stillActive(generation, epoch)) message.replaceChildren(renderError(error.message));
+              }
+            },
+          }, item.status === 'wanted' ? 'Mark requested' : 'Mark available'));
+        }
+        actions.push(h('button', {
+          class: 'danger small', type: 'button',
+          onclick: async () => {
+            if (!confirm('Delete request for ' + item.title + '?')) return;
+            const generation = authGeneration;
+            const epoch = panelEpoch;
+            const history = panelHistoryId;
+            const expectedSession = panelSessionId;
+            message.replaceChildren();
+            try {
+              if (!history || expectedSession === null) {
+                throw new Error('Request queue is still loading; try again.');
+              }
+              await requireVersionedMutations();
+              if (!stillActive(generation, epoch)) return;
+              if (!(await ensurePanelSession(generation, epoch))) return;
+              if (!stillActive(generation, epoch) || panelHistoryId !== history
+                || panelSessionId !== expectedSession) return;
+              const params = new URLSearchParams();
+              if (item.version !== undefined) params.set('version', item.version);
+              params.set('historyId', history);
+              params.set('sessionId', expectedSession);
+              await request('/api/v1/request/' + item.id + '?' + params.toString(), 'DELETE');
+              if (!stillActive(generation, epoch)) return;
+              if (editingId === item.id) resetForm();
+              await refresh();
+            } catch (error) {
+              if (stillActive(generation, epoch)) message.replaceChildren(renderError(error.message));
+            }
+          },
+        }, 'Delete'));
+        return h('article', { class: 'list-item' },
+          h('div', { class: 'card-head' },
+            h('h3', {}, item.title + (item.year ? ' (' + item.year + ')' : '')),
+            h('span', { class: 'row' }, [
+              h('span', { class: 'badge' }, item.kind),
+              h('span', { class: 'badge ' + statusClass }, item.status),
+            ])
+          ),
+          h('div', { class: 'meta' }, meta),
+          item.note ? h('div', { class: 'meta' }, 'Note: ' + item.note) : null,
+          h('div', { class: 'actions' }, actions)
+        );
+      })));
+    };
+
+    const invalidateForAuthChange = () => {
+      panelEpoch += 1;
+      panelRevision = state.authRevision;
+      panelSessionId = null;
+      setFormLocked(true);
+      resetForm();
+      message.replaceChildren(renderError('Your session changed in another tab; the request panel was reloaded.'));
+      list.replaceChildren(h('p', { class: 'muted' }, 'Reloading requests…'));
+      refresh();
+    };
+
+    const ensurePanelSession = async (generation, epoch) => {
+      if (!stillActive(generation, epoch)) return false;
+      if (!(await authStillCurrent(generation, panelRevision, panelSessionId))) {
+        if (generation === authGeneration && epoch === panelEpoch && panelCurrent()
+          && state.authenticated
+          && (state.authRevision !== panelRevision || state.sessionId !== panelSessionId)) {
+          invalidateForAuthChange();
+        }
+        return false;
+      }
+      return stillActive(generation, epoch)
+        && state.authRevision === panelRevision && state.sessionId === panelSessionId;
+    };
+
+    const refresh = async () => {
+      if (!panelCurrent()) return;
+      const generation = ++refreshGeneration;
+      const revision = panelRevision;
+      try {
+        const [queue, serviceList] = await Promise.all([
+          request('/api/v1/request'),
+          request('/api/v1/service'),
+        ]);
+        if (!panelCurrent() || generation !== refreshGeneration) return;
+        if (state.authRevision !== revision) {
+          invalidateForAuthChange();
+          return;
+        }
+        const historyId = queue && typeof queue.historyId === 'string' ? queue.historyId : '';
+        if (!historyId) {
+          list.replaceChildren(renderError('Request queue response is missing its history id.'));
+          return;
+        }
+        const sessionId = normalizeSessionId(queue.sessionId);
+        if (sessionId === null) {
+          list.replaceChildren(renderError('Request queue response is missing its session id.'));
+          return;
+        }
+        const historyChanged = panelHistoryId !== null && panelHistoryId !== historyId;
+        const sessionChanged = panelSessionId !== null && panelSessionId !== sessionId;
+        panelHistoryId = historyId;
+        panelSessionId = sessionId;
+        services = serviceList;
+        updateServiceOptions();
+        if (historyChanged || sessionChanged) {
+          panelEpoch += 1;
+          resetForm();
+          const reason = sessionChanged && historyChanged
+            ? 'The browser session and request queue history changed'
+            : sessionChanged
+              ? 'Your browser session changed'
+              : 'The request queue history changed';
+          message.replaceChildren(renderError(reason + '; the list was reloaded.'));
+        }
+        setFormLocked(false);
+        renderList(Array.isArray(queue.requests) ? queue.requests : []);
+      } catch (error) {
+        if (!panelCurrent() || generation !== refreshGeneration) return;
+        list.replaceChildren(renderError(error.message));
+      }
+    };
+
+    const form = h('form', {
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const session = formSession;
+        const editing = editingId;
+        const generation = authGeneration;
+        const epoch = panelEpoch;
+        formMessage.replaceChildren();
+        submitting = true;
+        syncFormControls();
+        try {
+          const submitted = payload();
+          await requireVersionedMutations();
+          if (formSession !== session || !stillActive(generation, epoch)) return;
+          if (!(await ensurePanelSession(generation, epoch))) return;
+          if (formSession !== session || !stillActive(generation, epoch)) return;
+          if (panelHistoryId !== submitted.historyId || panelSessionId !== submitted.sessionId) return;
+          if (editing !== null) {
+            await request('/api/v1/request/' + editing, 'PUT', submitted);
+          } else {
+            await request('/api/v1/request', 'POST', submitted);
+          }
+          if (!stillActive(generation, epoch)) return;
+          if (formSession === session) resetForm();
+          await refresh();
+        } catch (error) {
+          if (formSession === session && stillActive(generation, epoch)) {
+            formMessage.replaceChildren(renderError(error.message));
+          }
+        } finally {
+          submitting = false;
+          syncFormControls();
+        }
+      },
+    },
+      h('div', { class: 'grid' },
+        h('div', { class: 'field' }, h('label', { for: 'request-kind' }, 'Kind'), kind),
+        h('div', { class: 'field' }, h('label', { for: 'request-title' }, 'Title'), title),
+        h('div', { class: 'field' }, h('label', { for: 'request-year' }, 'Year'), year),
+        h('div', { class: 'field' }, h('label', { for: 'request-service' }, 'Service'), service),
+        h('div', { class: 'field' }, h('label', { for: 'request-remote-id' }, 'Remote id'), remoteId),
+        h('div', { class: 'field' }, h('label', { for: 'request-status' }, 'Status'), status),
+        h('div', { class: 'field' }, h('label', { for: 'request-note' }, 'Note'), note)
+      ),
+      h('div', { class: 'row' }, submitButton, cancelButton),
+      formMessage
+    );
+
+    setFormLocked(true);
+    content.replaceChildren(
+      sectionHead('Requests & watchlist', h('button', {
+        class: 'ghost small', type: 'button', onclick: () => refresh(),
+      }, 'Refresh')),
+      form,
+      h('div', { class: 'spacer' }),
+      message,
+      list
+    );
+    refresh();
   }
 
   function loadServices(content) {
