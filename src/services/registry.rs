@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
+use servarr_secret::is_masked_secret;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
@@ -21,7 +22,6 @@ const MAX_AGGREGATE_LIBRARY_BYTES: usize = 4 * 1024 * 1024;
 const LIBRARY_CONCURRENCY: usize = 2;
 const LIBRARY_REQUEST_CONCURRENCY: usize = 2;
 const LIBRARY_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr"];
-const MASKED_SECRET: &str = "********";
 const SERVICE_KINDS: &[&str] = &["radarr", "sonarr", "lidarr", "readarr", "prowlarr"];
 
 #[derive(Debug, Clone, Default)]
@@ -69,10 +69,6 @@ impl ServiceRegistry {
             library_requests: Arc::new(tokio::sync::Semaphore::new(LIBRARY_REQUEST_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
         }
-    }
-
-    pub fn mask_secret() -> &'static str {
-        MASKED_SECRET
     }
 
     pub async fn list(&self) -> Result<Vec<ManagedService>, ServiceError> {
@@ -127,9 +123,9 @@ impl ServiceRegistry {
             .api_key
             .as_deref()
             .map(str::trim)
-            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+            .is_some_and(|value| !value.is_empty() && !is_masked_secret(value));
         let api_key = match input.api_key {
-            Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+            Some(value) if is_masked_secret(&value) => existing.api_key.clone(),
             Some(value) => value,
             None => existing.api_key.clone(),
         };
@@ -221,7 +217,7 @@ impl ServiceRegistry {
             .api_key
             .as_deref()
             .map(str::trim)
-            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+            .is_some_and(|value| !value.is_empty() && !is_masked_secret(value));
         let borrowed_key = existing.is_some() && !key_supplied;
         let resolved = if let Some(existing) = existing {
             if let Some(expected_version) = input.version {
@@ -270,7 +266,7 @@ impl ServiceRegistry {
                 )]));
             }
             let api_key = match input.api_key {
-                Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+                Some(value) if is_masked_secret(&value) => existing.api_key.clone(),
                 Some(value) if !value.trim().is_empty() => value,
                 _ => existing.api_key.clone(),
             };
