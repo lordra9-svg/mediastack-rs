@@ -15,6 +15,7 @@
   let searchGeneration = 0;
   let authGeneration = 0;
   let authSuccessGeneration = 0;
+  let authAttemptGeneration = 0;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -93,6 +94,13 @@
     if (status.versionedMutations !== true) {
       throw new Error('Server no longer supports optimistic version checks (it may have been rolled back). Reload the panel before making changes.');
     }
+  }
+
+  async function authStillCurrent(generation, revision) {
+    if (generation !== authGeneration) return false;
+    const status = await refreshAuthStatus(generation);
+    if (generation !== authGeneration) return false;
+    return Boolean(status.authenticated) && Number(status.authRevision || 0) === revision;
   }
 
   function safeHttpUrl(value) {
@@ -183,6 +191,7 @@
         submitButton.disabled = true;
         message.replaceChildren();
         const generation = authGeneration;
+        authAttemptGeneration += 1;
         try {
           await request(isSetup ? '/api/v1/auth/setup' : '/api/v1/auth/login', 'POST', {
             username: username.value,
@@ -249,6 +258,7 @@
       onclick: async () => {
         const requestGeneration = authGeneration;
         const requestSuccessGeneration = authSuccessGeneration;
+        const requestAttemptGeneration = authAttemptGeneration;
         logoutButton.disabled = true;
         shellMessage.replaceChildren();
         try {
@@ -261,7 +271,7 @@
           }
           return;
         }
-        if (requestSuccessGeneration !== authSuccessGeneration) return;
+        if (requestSuccessGeneration !== authSuccessGeneration || requestAttemptGeneration !== authAttemptGeneration) return;
         authGeneration += 1;
         const generation = authGeneration;
         let status = null;
@@ -564,9 +574,10 @@
                 class: 'ghost small', type: 'button',
                 onclick: async () => {
                   const generation = authGeneration;
+                  const revision = state.authRevision;
                   try {
                     await requireVersionedMutations();
-                    if (generation !== authGeneration) return;
+                    if (!(await authStillCurrent(generation, revision))) return;
                     await request('/api/v1/service/' + service.id, 'PUT', { enable: !service.enable, version: service.version });
                     if (generation !== authGeneration) return;
                     await refresh();
@@ -580,9 +591,10 @@
                 onclick: async () => {
                   if (!confirm('Delete ' + service.name + '?')) return;
                   const generation = authGeneration;
+                  const revision = state.authRevision;
                   try {
                     await requireVersionedMutations();
-                    if (generation !== authGeneration) return;
+                    if (!(await authStillCurrent(generation, revision))) return;
                     const suffix = service.version === undefined
                       ? ''
                       : '?version=' + encodeURIComponent(service.version);
@@ -642,10 +654,13 @@
         const editing = editingId;
         const submitted = payload();
         const generation = authGeneration;
+        const revision = state.authRevision;
         message.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
+          if (formSession !== session || generation !== authGeneration) return;
+          if (!(await authStillCurrent(generation, revision))) return;
           if (formSession !== session || generation !== authGeneration) return;
           if (editing !== null) {
             await request('/api/v1/service/' + editing, 'PUT', submitted);
