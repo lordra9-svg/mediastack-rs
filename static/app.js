@@ -69,19 +69,22 @@
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && generation === authGeneration) {
         const nextGeneration = authGeneration + 1;
         authGeneration = nextGeneration;
-        state.authenticated = false;
-        state.setupRequired = false;
         let status = null;
+        let statusError = null;
         try {
           status = await refreshAuthStatus(nextGeneration);
-        } catch { /* keep the last known auth revision */ }
+        } catch (error) {
+          statusError = error;
+        }
         if (nextGeneration === authGeneration) {
           if (status && status.authenticated) {
             state.authenticated = true;
             renderShell();
-          } else {
+          } else if (status) {
             state.authenticated = false;
             renderAuth();
+          } else {
+            renderAuthStatusError(statusError || new Error('Request failed.'));
           }
         }
       }
@@ -201,6 +204,24 @@
     return h('div', { class: 'error', role: 'alert' }, message);
   }
 
+  function renderAuthStatusError(error) {
+    const retry = h('button', {
+      class: 'primary', type: 'button',
+      onclick: () => {
+        retry.disabled = true;
+        boot().finally(() => { retry.disabled = false; });
+      },
+    }, 'Retry');
+    replace(h('div', { class: 'app-shell' },
+      transportWarning(),
+      h('div', { class: 'panel auth-wrap' },
+        h('h1', {}, 'Media', h('span', {}, 'Stack')),
+        renderError('Could not confirm your session: ' + error.message),
+        retry
+      )
+    ));
+  }
+
   function isInsecureRemote() {
     if (window.location.protocol === 'https:') return false;
     const host = window.location.hostname;
@@ -242,7 +263,7 @@
       if (!state.authenticated) renderAuth();
       else renderShell();
     } catch (error) {
-      replace(h('div', { class: 'app-shell' }, h('div', { class: 'panel auth-wrap' }, renderError(error.message))));
+      renderAuthStatusError(error);
     }
   }
 
@@ -348,17 +369,22 @@
         authGeneration += 1;
         const generation = authGeneration;
         let status = null;
+        let statusError = null;
         try {
           status = await refreshAuthStatus(generation);
-        } catch { /* login will refresh the revision on conflict */ }
+        } catch (error) {
+          statusError = error;
+        }
         if (generation !== authGeneration) return;
         if (status && status.authenticated) {
           state.authenticated = true;
           renderShell();
-        } else {
+        } else if (status) {
           state.authenticated = false;
           state.setupRequired = false;
           renderAuth();
+        } else {
+          renderAuthStatusError(statusError || new Error('Request failed.'));
         }
       },
     }, 'Sign out');
