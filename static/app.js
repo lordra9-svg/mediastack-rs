@@ -254,8 +254,10 @@
       renderInsecureTransport();
       return;
     }
+    const generation = authGeneration;
     try {
       const status = await fetchAuthStatus();
+      if (generation !== authGeneration) return;
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
@@ -263,8 +265,18 @@
       if (!state.authenticated) renderAuth();
       else renderShell();
     } catch (error) {
-      renderAuthStatusError(error);
+      if (generation === authGeneration) renderAuthStatusError(error);
     }
+  }
+
+  function renderSigningOut() {
+    replace(h('div', { class: 'app-shell' },
+      transportWarning(),
+      h('div', { class: 'panel auth-wrap' },
+        h('h1', {}, 'Media', h('span', {}, 'Stack')),
+        h('p', { class: 'muted', role: 'status' }, 'Signing out…')
+      )
+    ));
   }
 
   function renderAuth(initialError = null) {
@@ -366,6 +378,7 @@
           return;
         }
         if (requestSuccessGeneration !== authSuccessGeneration || requestAttemptGeneration !== authAttemptGeneration) return;
+        renderSigningOut();
         authGeneration += 1;
         const generation = authGeneration;
         let status = null;
