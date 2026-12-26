@@ -630,10 +630,24 @@
     let panelHistoryId = null;
     let panelEpoch = 0;
     let refreshGeneration = 0;
+    let formLocked = true;
+    let submitting = false;
 
     const panelCurrent = () => activeRequestsPanel === panel;
     const stillActive = (generation, epoch) =>
       generation === authGeneration && epoch === panelEpoch && panelCurrent();
+
+    const syncFormControls = () => {
+      for (const control of [kind, title, year, service, remoteId, status, note]) {
+        control.disabled = formLocked;
+      }
+      submitButton.disabled = formLocked || submitting;
+      cancelButton.disabled = formLocked;
+    };
+    const setFormLocked = (locked) => {
+      formLocked = locked;
+      syncFormControls();
+    };
 
     const updateServiceOptions = () => {
       const current = service.value;
@@ -839,6 +853,7 @@
       panelEpoch += 1;
       panelRevision = state.authRevision;
       panelSessionId = null;
+      setFormLocked(true);
       resetForm();
       message.replaceChildren(renderError('Your session changed in another tab; the request panel was reloaded.'));
       list.replaceChildren(h('p', { class: 'muted' }, 'Reloading requests…'));
@@ -899,6 +914,7 @@
               : 'The request queue history changed';
           message.replaceChildren(renderError(reason + '; the list was reloaded.'));
         }
+        setFormLocked(false);
         renderList(Array.isArray(queue.requests) ? queue.requests : []);
       } catch (error) {
         if (!panelCurrent() || generation !== refreshGeneration) return;
@@ -914,7 +930,8 @@
         const generation = authGeneration;
         const epoch = panelEpoch;
         formMessage.replaceChildren();
-        submitButton.disabled = true;
+        submitting = true;
+        syncFormControls();
         try {
           const submitted = payload();
           await requireVersionedMutations();
@@ -935,7 +952,8 @@
             formMessage.replaceChildren(renderError(error.message));
           }
         } finally {
-          submitButton.disabled = false;
+          submitting = false;
+          syncFormControls();
         }
       },
     },
@@ -952,6 +970,7 @@
       formMessage
     );
 
+    setFormLocked(true);
     content.replaceChildren(
       sectionHead('Requests & watchlist', h('button', {
         class: 'ghost small', type: 'button', onclick: () => refresh(),
