@@ -695,10 +695,11 @@
             class: 'ghost small', type: 'button',
             onclick: async () => {
               const generation = authGeneration;
+              const revision = state.authRevision;
               message.replaceChildren();
               try {
                 await requireVersionedMutations();
-                if (generation !== authGeneration) return;
+                if (!(await authStillCurrent(generation, revision))) return;
                 await request('/api/v1/request/' + item.id, 'PUT', {
                   version: item.version,
                   kind: item.kind,
@@ -722,10 +723,11 @@
           onclick: async () => {
             if (!confirm('Delete request for ' + item.title + '?')) return;
             const generation = authGeneration;
+            const revision = state.authRevision;
             message.replaceChildren();
             try {
               await requireVersionedMutations();
-              if (generation !== authGeneration) return;
+              if (!(await authStillCurrent(generation, revision))) return;
               const suffix = item.version === undefined
                 ? ''
                 : '?version=' + encodeURIComponent(item.version);
@@ -777,10 +779,13 @@
         const editing = editingId;
         const submitted = payload();
         const generation = authGeneration;
+        const revision = state.authRevision;
         formMessage.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
+          if (formSession !== session || generation !== authGeneration) return;
+          if (!(await authStillCurrent(generation, revision))) return;
           if (formSession !== session || generation !== authGeneration) return;
           if (editing !== null) {
             await request('/api/v1/request/' + editing, 'PUT', submitted);
