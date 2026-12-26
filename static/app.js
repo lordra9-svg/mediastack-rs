@@ -14,6 +14,7 @@
   let libraryGeneration = 0;
   let searchGeneration = 0;
   let authGeneration = 0;
+  let authSuccessGeneration = 0;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -190,6 +191,7 @@
           });
           if (generation !== authGeneration) return;
           authGeneration += 1;
+          authSuccessGeneration += 1;
           state.authenticated = true;
           state.setupRequired = false;
           renderShell();
@@ -246,26 +248,33 @@
       class: 'ghost', type: 'button',
       onclick: async () => {
         const requestGeneration = authGeneration;
+        const requestSuccessGeneration = authSuccessGeneration;
         logoutButton.disabled = true;
         shellMessage.replaceChildren();
         try {
           await request('/api/v1/auth/logout', 'POST', {});
         } catch (error) {
-          if (requestGeneration === authGeneration) {
+          if (requestGeneration === authGeneration && requestSuccessGeneration === authSuccessGeneration) {
             logoutButton.disabled = false;
             shellMessage.replaceChildren(renderError(
               'Sign out failed; your session may still be active. Retry sign out. ' + error.message));
           }
           return;
         }
-        if (requestGeneration !== authGeneration) return;
+        if (requestSuccessGeneration !== authSuccessGeneration) return;
         authGeneration += 1;
         const generation = authGeneration;
-        try { await refreshAuthStatus(generation); } catch { /* login will refresh the revision on conflict */ }
+        let status = null;
+        try { status = await refreshAuthStatus(generation); } catch { /* login will refresh the revision on conflict */ }
         if (generation !== authGeneration) return;
-        state.authenticated = false;
-        state.setupRequired = false;
-        renderAuth();
+        if (status && status.authenticated) {
+          state.authenticated = true;
+          renderShell();
+        } else {
+          state.authenticated = false;
+          state.setupRequired = false;
+          renderAuth();
+        }
       },
     }, 'Sign out');
     const content = h('main', { id: 'view' });
@@ -554,26 +563,36 @@
               h('button', {
                 class: 'ghost small', type: 'button',
                 onclick: async () => {
+                  const generation = authGeneration;
                   try {
                     await requireVersionedMutations();
+                    if (generation !== authGeneration) return;
                     await request('/api/v1/service/' + service.id, 'PUT', { enable: !service.enable, version: service.version });
+                    if (generation !== authGeneration) return;
                     await refresh();
-                  } catch (error) { message.replaceChildren(renderError(error.message)); }
+                  } catch (error) {
+                    if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+                  }
                 },
               }, service.enable ? 'Disable' : 'Enable'),
               h('button', {
                 class: 'danger small', type: 'button',
                 onclick: async () => {
                   if (!confirm('Delete ' + service.name + '?')) return;
+                  const generation = authGeneration;
                   try {
                     await requireVersionedMutations();
+                    if (generation !== authGeneration) return;
                     const suffix = service.version === undefined
                       ? ''
                       : '?version=' + encodeURIComponent(service.version);
                     await request('/api/v1/service/' + service.id + suffix, 'DELETE');
+                    if (generation !== authGeneration) return;
                     if (editingId === service.id) resetForm();
                     await refresh();
-                  } catch (error) { message.replaceChildren(renderError(error.message)); }
+                  } catch (error) {
+                    if (generation === authGeneration) message.replaceChildren(renderError(error.message));
+                  }
                 },
               }, 'Delete')
             )
@@ -622,20 +641,24 @@
         const session = formSession;
         const editing = editingId;
         const submitted = payload();
+        const generation = authGeneration;
         message.replaceChildren();
         submitButton.disabled = true;
         try {
           await requireVersionedMutations();
-          if (formSession !== session) return;
+          if (formSession !== session || generation !== authGeneration) return;
           if (editing !== null) {
             await request('/api/v1/service/' + editing, 'PUT', submitted);
           } else {
             await request('/api/v1/service', 'POST', submitted);
           }
+          if (generation !== authGeneration) return;
           if (formSession === session) resetForm();
           await refresh();
         } catch (error) {
-          if (formSession === session) message.replaceChildren(renderError(error.message));
+          if (formSession === session && generation === authGeneration) {
+            message.replaceChildren(renderError(error.message));
+          }
         } finally {
           submitButton.disabled = false;
         }
