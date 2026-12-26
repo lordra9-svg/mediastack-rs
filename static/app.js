@@ -2,6 +2,7 @@
   'use strict';
 
   const root = document.getElementById('app');
+  const AUTH_STATUS_TIMEOUT_MS = 15000;
   const state = {
     authenticated: false,
     setupRequired: false,
@@ -36,15 +37,30 @@
     return node;
   }
 
-  async function request(path, method = 'GET', body = null) {
+  async function request(path, method = 'GET', body = null, timeoutMs = 0) {
     const generation = authGeneration;
     const options = { method, credentials: 'same-origin', headers: {} };
     if (body !== null) {
       options.headers['content-type'] = 'application/json';
       options.body = JSON.stringify(body);
     }
-    const response = await fetch(path, options);
-    const text = await response.text();
+    let timer = null;
+    if (timeoutMs > 0) {
+      const controller = new AbortController();
+      options.signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
+    let response;
+    let text;
+    try {
+      response = await fetch(path, options);
+      text = await response.text();
+    } catch (error) {
+      if (options.signal && options.signal.aborted) throw new Error('Request timed out.');
+      throw error;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     let data = null;
     if (text) {
       try { data = JSON.parse(text); } catch { data = text; }
@@ -85,9 +101,13 @@
     return data;
   }
 
+  function fetchAuthStatus() {
+    return request('/api/v1/auth/status', 'GET', null, AUTH_STATUS_TIMEOUT_MS);
+  }
+
   async function refreshAuthStatus(expectedGeneration = null) {
     let sequence = ++authStatusGeneration;
-    let entry = { sequence, pending: request('/api/v1/auth/status'), settled: false };
+    let entry = { sequence, pending: fetchAuthStatus(), settled: false };
     authStatusLatest = entry;
     while (true) {
       let status = null;
@@ -108,7 +128,7 @@
       const latest = authStatusLatest;
       if (latest.settled) {
         sequence = ++authStatusGeneration;
-        entry = { sequence, pending: request('/api/v1/auth/status'), settled: false };
+        entry = { sequence, pending: fetchAuthStatus(), settled: false };
         authStatusLatest = entry;
         continue;
       }
@@ -197,7 +217,7 @@
       return;
     }
     try {
-      const status = await request('/api/v1/auth/status');
+      const status = await fetchAuthStatus();
       state.setupRequired = Boolean(status.setupRequired);
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
