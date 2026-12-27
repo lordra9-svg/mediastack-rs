@@ -572,7 +572,22 @@
       updateSyncView();
     } catch (error) {
       if (generation !== dashboardGeneration) return;
-      content.replaceChildren(sectionHead('Service health'), renderError(error.message));
+      const retryButton = h('button', {
+        class: 'ghost small', type: 'button', onclick: () => loadDashboard(content),
+      }, 'Refresh');
+      if (syncView) {
+        content.replaceChildren(
+          sectionHead('Service health', syncView.button, retryButton),
+          renderError(error.message),
+          syncView.results
+        );
+        updateSyncView();
+      } else {
+        content.replaceChildren(
+          sectionHead('Service health', retryButton),
+          renderError(error.message)
+        );
+      }
     }
   }
 
