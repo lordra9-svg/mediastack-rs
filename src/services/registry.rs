@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -7,7 +8,8 @@ use servarr_secret::is_masked_secret;
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
 use crate::models::{
-    LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ServiceStatus, UnifiedSearchResult,
+    LibraryDetail, LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ServiceStatus,
+    UnifiedSearchResult,
 };
 use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
 
@@ -36,6 +38,12 @@ pub struct ServiceInput {
     pub priority: Option<i32>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LibraryItemUpdate {
+    pub version: Option<i64>,
+    pub monitored: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceTestResult {
@@ -57,6 +65,7 @@ pub struct ServiceRegistry {
     library_slots: Arc<tokio::sync::Semaphore>,
     library_requests: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
+    service_write_gates: std::sync::Mutex<HashMap<i64, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl ServiceRegistry {
@@ -68,6 +77,7 @@ impl ServiceRegistry {
             library_slots: Arc::new(tokio::sync::Semaphore::new(LIBRARY_CONCURRENCY)),
             library_requests: Arc::new(tokio::sync::Semaphore::new(LIBRARY_REQUEST_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
+            service_write_gates: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -147,6 +157,8 @@ impl ServiceRegistry {
             )]));
         }
         let name = fields.name.clone();
+        let write_gate = self.service_write_gate(id);
+        let _write_gate = write_gate.lock().await;
         match self
             .repository
             .update(id, fields, existing.version, &now_rfc3339())
@@ -170,13 +182,17 @@ impl ServiceRegistry {
     }
 
     pub async fn delete(&self, id: i64, expected_version: Option<i64>) -> Result<(), ServiceError> {
+        if let Some(expected_version) = expected_version
+            && expected_version <= 0
+        {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "version",
+                "Version must be positive",
+            )]));
+        }
+        let write_gate = self.service_write_gate(id);
+        let _write_gate = write_gate.lock().await;
         if let Some(expected_version) = expected_version {
-            if expected_version <= 0 {
-                return Err(ServiceError::Validation(vec![ValidationError::new(
-                    "version",
-                    "Version must be positive",
-                )]));
-            }
             if self
                 .repository
                 .delete_if_version(id, expected_version)
@@ -601,6 +617,181 @@ impl ServiceRegistry {
         ))
     }
 
+    pub async fn library_detail(
+        &self,
+        service_id: i64,
+        remote_id: i64,
+    ) -> Result<(LibraryDetail, tokio::sync::OwnedSemaphorePermit), ServiceError> {
+        validate_library_item_ids(service_id, remote_id)?;
+        let service = self.get(service_id).await?;
+        validate_library_service(&service)?;
+        let admission = self
+            .library_requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ServiceError::TooManyRequests("library service is busy; try again".to_string())
+            })?;
+        let _slot = self.acquire_library_slot().await?;
+        let current = self.reload_library_service(&service).await?;
+        let resource = client::fetch_library_item(
+            &self.client,
+            &current.base_url,
+            &current.api_key,
+            &current.kind,
+            remote_id,
+        )
+        .await
+        .map_err(|error| map_library_item_error(error, "fetch library item"))?;
+        let detail = normalize_library_detail(&current, remote_id, &resource)
+            .map_err(ServiceError::BadGateway)?;
+        Ok((detail, admission))
+    }
+
+    pub async fn update_library_item(
+        &self,
+        service_id: i64,
+        remote_id: i64,
+        input: LibraryItemUpdate,
+    ) -> Result<(LibraryDetail, tokio::sync::OwnedSemaphorePermit), ServiceError> {
+        let mut errors = Vec::new();
+        if service_id <= 0 {
+            errors.push(
+                ValidationError::new("serviceId", "Service id must be positive")
+                    .with_attempted(service_id),
+            );
+        }
+        if remote_id <= 0 {
+            errors.push(
+                ValidationError::new("remoteId", "Remote id must be positive")
+                    .with_attempted(remote_id),
+            );
+        }
+        let version = match input.version {
+            Some(value) if value > 0 => Some(value),
+            Some(value) => {
+                errors.push(
+                    ValidationError::new("version", "Version must be positive")
+                        .with_attempted(value),
+                );
+                None
+            }
+            None => {
+                errors.push(ValidationError::new("version", "Version is required"));
+                None
+            }
+        };
+        if input.monitored.is_none() {
+            errors.push(ValidationError::new("monitored", "Monitored is required"));
+        }
+        if !errors.is_empty() {
+            return Err(ServiceError::Validation(errors));
+        }
+        let version = version.unwrap_or_default();
+        let monitored = input.monitored.unwrap_or_default();
+        let service = self.get(service_id).await?;
+        validate_library_service(&service)?;
+        if version != service.version {
+            return Err(ServiceError::Conflict(
+                "service was changed; reload the library item and try again".to_string(),
+            ));
+        }
+        let admission = self
+            .library_requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ServiceError::TooManyRequests("library service is busy; try again".to_string())
+            })?;
+        let _slot = self.acquire_library_slot().await?;
+        let current = self.reload_library_service(&service).await?;
+        let (resource, etag) = client::fetch_library_item_for_update(
+            &self.client,
+            &current.base_url,
+            &current.api_key,
+            &current.kind,
+            remote_id,
+        )
+        .await
+        .map_err(|error| map_library_item_error(error, "fetch library item"))?;
+        let resource = client::prepare_library_item_update(resource, remote_id, monitored)
+            .map_err(|error| map_library_item_error(error, "prepare library update"))?;
+        let write_gate = self.service_write_gate(service_id);
+        let _write_gate = write_gate.lock().await;
+        let current = self.reload_library_service(&service).await?;
+        let resource = client::put_library_item(
+            &self.client,
+            &current.base_url,
+            &current.api_key,
+            &current.kind,
+            remote_id,
+            &resource,
+            etag.as_deref(),
+        )
+        .await
+        .map_err(|error| map_library_item_error(error, "update library item"))?;
+        let detail = normalize_library_detail(&current, remote_id, &resource)
+            .map_err(ServiceError::BadGateway)?;
+        if detail.monitored != Some(monitored) {
+            return Err(ServiceError::BadGateway(
+                "service did not confirm the requested monitored state".to_string(),
+            ));
+        }
+        Ok((detail, admission))
+    }
+
+    fn service_write_gate(&self, service_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .service_write_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&service_id).and_then(Weak::upgrade) {
+            gate
+        } else {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            gates.insert(service_id, Arc::downgrade(&gate));
+            gate
+        }
+    }
+
+    async fn acquire_library_slot(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ServiceError> {
+        match tokio::time::timeout(SLOT_WAIT, self.library_slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(ServiceError::BadGateway(
+                "library service limiter was closed".to_string(),
+            )),
+            Err(_) => Err(ServiceError::TooManyRequests(
+                "library service is busy; try again".to_string(),
+            )),
+        }
+    }
+
+    async fn reload_library_service(
+        &self,
+        snapshot: &ManagedService,
+    ) -> Result<ManagedService, ServiceError> {
+        match self.repository.get(snapshot.id).await? {
+            Some(current)
+                if current.enable
+                    && LIBRARY_KINDS.contains(&current.kind.as_str())
+                    && current.kind == snapshot.kind
+                    && current.version == snapshot.version =>
+            {
+                Ok(current)
+            }
+            Some(_) => Err(ServiceError::Conflict(
+                "service was changed before the request was sent; reload and try again".to_string(),
+            )),
+            None => Err(ServiceError::NotFound(format!(
+                "service {} was not found",
+                snapshot.id
+            ))),
+        }
+    }
+
     pub async fn search(
         &self,
         query: Option<&str>,
@@ -863,6 +1054,111 @@ fn raw_library_title<'a>(
     .and_then(serde_json::Value::as_str)
 }
 
+fn validate_library_item_ids(service_id: i64, remote_id: i64) -> Result<(), ServiceError> {
+    let mut errors = Vec::new();
+    if service_id <= 0 {
+        errors.push(
+            ValidationError::new("serviceId", "Service id must be positive")
+                .with_attempted(service_id),
+        );
+    }
+    if remote_id <= 0 {
+        errors.push(
+            ValidationError::new("remoteId", "Remote id must be positive")
+                .with_attempted(remote_id),
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ServiceError::Validation(errors))
+    }
+}
+
+fn validate_library_service(service: &ManagedService) -> Result<(), ServiceError> {
+    let mut errors = Vec::new();
+    if !service.enable {
+        errors.push(ValidationError::new("serviceId", "Service is disabled"));
+    }
+    if !LIBRARY_KINDS.contains(&service.kind.as_str()) {
+        errors.push(ValidationError::new(
+            "serviceId",
+            "Service kind does not support library items",
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ServiceError::Validation(errors))
+    }
+}
+
+fn map_library_item_error(error: client::LibraryItemError, action: &str) -> ServiceError {
+    match error {
+        client::LibraryItemError::NotFound => {
+            ServiceError::NotFound("library item was not found on the service".to_string())
+        }
+        client::LibraryItemError::Conflict => ServiceError::Conflict(
+            "library item was changed on the service; reload and try again".to_string(),
+        ),
+        client::LibraryItemError::Other(message) => {
+            ServiceError::BadGateway(format!("could not {action}: {message}"))
+        }
+    }
+}
+
+fn normalize_library_detail(
+    service: &ManagedService,
+    requested_remote_id: i64,
+    resource: &serde_json::Value,
+) -> Result<LibraryDetail, String> {
+    let remote_id = resource
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "service returned invalid library response".to_string())?;
+    if remote_id != requested_remote_id {
+        return Err("service returned an unexpected library item".to_string());
+    }
+    let title = raw_library_title(service, resource)
+        .ok_or_else(|| "service returned invalid library response".to_string())?
+        .to_string();
+    let year = resource
+        .get("year")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
+    let monitored = resource
+        .get("monitored")
+        .and_then(serde_json::Value::as_bool);
+    let path = resource
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let overview = resource
+        .get("overview")
+        .or_else(|| resource.get("description"))
+        .or_else(|| resource.get("biography"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let status = resource
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(LibraryDetail {
+        service_id: service.id,
+        service_version: service.version,
+        service_name: service.name.clone(),
+        kind: service.kind.clone(),
+        remote_id,
+        title,
+        year,
+        monitored,
+        path,
+        overview,
+        status,
+    })
+}
+
 fn normalize_library_item(
     service: &ManagedService,
     resource: serde_json::Value,
@@ -1059,6 +1355,28 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn library_detail_uses_biography_for_readarr_authors() {
+        let mut service = test_service();
+        service.kind = "readarr".to_string();
+        let detail = normalize_library_detail(
+            &service,
+            7,
+            &serde_json::json!({
+                "id": 7,
+                "authorName": "Frank Herbert",
+                "monitored": true,
+                "biography": "American science-fiction author."
+            }),
+        )
+        .unwrap();
+        assert_eq!(detail.title, "Frank Herbert");
+        assert_eq!(
+            detail.overview.as_deref(),
+            Some("American science-fiction author.")
+        );
     }
 
     #[test]

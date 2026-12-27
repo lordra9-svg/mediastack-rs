@@ -2,15 +2,16 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::AppState;
+use crate::api::auth::AuthPrincipal;
 use crate::error::ApiError;
 use crate::models::{ServiceStatus, UnifiedSearchResult};
-use crate::services::ServiceError;
+use crate::services::{LibraryItemUpdate, ServiceError, ValidationError};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,16 +148,12 @@ fn delivery_timeout_error() -> std::io::Error {
     )
 }
 
-pub async fn library(
-    State(state): State<AppState>,
-    Query(query): Query<LibraryQuery>,
-) -> Result<Response, ApiError> {
-    let (response, admission) = state
-        .registry
-        .library(query.kind.as_deref(), query.query.as_deref())
-        .await?;
+fn leased_json_body<T: serde::Serialize>(
+    value: &T,
+    admission: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Body, ApiError> {
     let body = Bytes::from(
-        serde_json::to_vec(&response)
+        serde_json::to_vec(value)
             .map_err(|error| ApiError::from(ServiceError::Internal(anyhow::Error::new(error))))?,
     );
     let deadline = tokio::time::Instant::now() + LIBRARY_DELIVERY_TIMEOUT;
@@ -207,13 +204,114 @@ pub async fn library(
             }
         },
     );
+    Ok(Body::from_stream(stream))
+}
+
+pub async fn library(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryQuery>,
+) -> Result<Response, ApiError> {
+    let (response, admission) = state
+        .registry
+        .library(query.kind.as_deref(), query.query.as_deref())
+        .await?;
+    let body = leased_json_body(&response, admission)?;
 
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        Body::from_stream(stream),
+        body,
     )
         .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryItemUpdatePayload {
+    pub version: Option<i64>,
+    pub monitored: Option<bool>,
+    pub session_id: Option<i64>,
+}
+
+impl From<LibraryItemUpdatePayload> for LibraryItemUpdate {
+    fn from(payload: LibraryItemUpdatePayload) -> Self {
+        Self {
+            version: payload.version,
+            monitored: payload.monitored,
+        }
+    }
+}
+
+fn ensure_library_session(
+    principal: &AuthPrincipal,
+    expected_session_id: Option<i64>,
+) -> Result<(), ServiceError> {
+    let AuthPrincipal::Session { session_id } = principal else {
+        return Ok(());
+    };
+    let Some(expected_session_id) = expected_session_id else {
+        return Err(ServiceError::Validation(vec![ValidationError::new(
+            "sessionId",
+            "Session id is required; reload the library item",
+        )]));
+    };
+    if expected_session_id <= 0 {
+        return Err(ServiceError::Validation(vec![ValidationError::new(
+            "sessionId",
+            "Session id must be positive",
+        )]));
+    }
+    if expected_session_id != *session_id {
+        return Err(ServiceError::Conflict(
+            "browser session changed; reload the library item and try again".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn library_item(
+    Path((service_id, remote_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    let (item, admission) = state.registry.library_detail(service_id, remote_id).await?;
+    let body = leased_json_body(&item, admission)?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response())
+}
+
+pub async fn update_library_item(
+    Path((service_id, remote_id)): Path<(i64, i64)>,
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(payload): Json<LibraryItemUpdatePayload>,
+) -> Result<Response, ApiError> {
+    ensure_library_session(&principal, payload.session_id)?;
+    let (item, admission) = state
+        .registry
+        .update_library_item(service_id, remote_id, payload.into())
+        .await?;
+    let body = leased_json_body(&item, admission)?;
+    let location = format!("/api/v1/library/{service_id}/{remote_id}");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::LOCATION,
+        HeaderValue::from_str(&location).map_err(|_| {
+            ApiError::from(ServiceError::Internal(anyhow::anyhow!(
+                "invalid library item location header"
+            )))
+        })?,
+    );
+
+    Ok((StatusCode::ACCEPTED, headers, body).into_response())
 }
 
 pub async fn search(

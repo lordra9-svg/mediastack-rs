@@ -41,5 +41,9 @@ pub fn protected_router() -> Router<AppState> {
         )
         .route("/status", get(dashboard::status))
         .route("/library", get(dashboard::library))
+        .route(
+            "/library/{service_id}/{remote_id}",
+            get(dashboard::library_item).put(dashboard::update_library_item),
+        )
         .route("/search", get(dashboard::search))
 }
