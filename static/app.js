@@ -504,7 +504,8 @@
       detail.replaceChildren();
     };
 
-    const renderDetail = (item, feedback = null) => {
+    const renderDetail = (item, feedback = null, detailSessionId = state.sessionId) => {
+      const capturedSession = normalizeSessionId(detailSessionId);
       const canToggle = typeof item.monitored === 'boolean';
       const monitored = h('input', { id: 'library-detail-monitored', type: 'checkbox' });
       monitored.checked = item.monitored === true;
@@ -531,7 +532,7 @@
           message.replaceChildren();
           const generation = authGeneration;
           const revision = state.authRevision;
-          let expectedSession = state.sessionId;
+          let expectedSession = capturedSession;
           const token = detailToken;
           try {
             await requireLibraryItemMutations();
@@ -541,21 +542,23 @@
               : await authStillCurrent(generation, revision, expectedSession);
             if (!sessionCurrent) {
               if (token === detailToken && generation === authGeneration) {
-                message.replaceChildren(renderError('Browser session changed; reload the item details before saving.'));
+                await openDetail(item.serviceId, item.remoteId,
+                  renderError('Browser session changed; loaded the latest details.'));
               }
               return;
             }
             if (expectedSession === null) {
-              expectedSession = state.sessionId;
-              if (expectedSession === null) {
-                throw new Error('Browser session is not ready; reload the panel before saving.');
+              if (state.sessionId === null) {
+                throw new Error('Browser session is not ready; reload the detail before saving.');
               }
+              await openDetail(item.serviceId, item.remoteId,
+                renderError('Browser session confirmed; loaded the latest details.'));
+              return;
             }
-            if (token !== detailToken || generation !== authGeneration
-              || state.sessionId !== expectedSession) {
-              if (token === detailToken && generation === authGeneration) {
-                message.replaceChildren(renderError('Browser session changed; reload the item details before saving.'));
-              }
+            if (token !== detailToken || generation !== authGeneration) return;
+            if (state.sessionId !== expectedSession) {
+              await openDetail(item.serviceId, item.remoteId,
+                renderError('Browser session changed; loaded the latest details.'));
               return;
             }
             const updated = await request('/api/v1/library/' + item.serviceId + '/' + item.remoteId, 'PUT', {
@@ -564,7 +567,7 @@
               sessionId: expectedSession,
             });
             if (generation !== authGeneration) return;
-            load();
+            if (results.isConnected) load();
             if (token !== detailToken) return;
             renderDetail(updated, h('div', { class: 'success' }, 'Monitored state updated.'));
           } catch (error) {
@@ -605,15 +608,24 @@
 
     const openDetail = async (serviceId, remoteId, feedback = null) => {
       const token = ++detailToken;
+      const generation = authGeneration;
       detail.replaceChildren(h('article', { class: 'card detail-panel' },
         h('p', { class: 'muted' }, 'Loading item details…')
       ));
       try {
         const item = await request('/api/v1/library/' + serviceId + '/' + remoteId);
-        if (token !== detailToken) return;
-        renderDetail(item, feedback);
+        if (token !== detailToken || generation !== authGeneration) return;
+        if (state.sessionId === null) {
+          try {
+            await refreshAuthStatus(generation);
+          } catch {
+            /* the save flow will require a confirmed session */
+          }
+          if (token !== detailToken || generation !== authGeneration) return;
+        }
+        renderDetail(item, feedback, state.sessionId);
       } catch (error) {
-        if (token !== detailToken) return;
+        if (token !== detailToken || generation !== authGeneration) return;
         detail.replaceChildren(h('article', { class: 'card detail-panel' },
           h('div', { class: 'card-head' },
             h('span', { class: 'card-title' }, 'Item details'),
