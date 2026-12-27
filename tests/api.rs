@@ -1152,6 +1152,102 @@ async fn sync_triggers_prowlarr_applications_and_reports_per_service_results() {
 }
 
 #[tokio::test]
+async fn cookie_mutations_reject_cross_origin_requests_but_api_keys_are_exempt() {
+    let app = test_app().await;
+    let setup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::CREATED);
+    let cookie = setup
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let cross_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_sync.status(), StatusCode::FORBIDDEN);
+
+    let same_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_sync.status(), StatusCode::OK);
+
+    let missing_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_origin_sync.status(), StatusCode::OK);
+
+    let cross_origin_get = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/system/status")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_get.status(), StatusCode::OK);
+
+    let api_key_cross_origin = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/sync"))
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_cross_origin.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
     let mock_url = start_mock(
         Router::new()

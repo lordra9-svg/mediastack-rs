@@ -47,8 +47,11 @@ are sent with the request and can be observed in transit. Put MediaStack behind
 an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
 panel over HTTPS. The reverse proxy must preserve the browser-facing `Host`
 header (including any non-default port, for example with nginx
-`proxy_set_header Host $http_host;`): logout compares `Origin` with `Host` and
-returns 403 if the proxy rewrites `Host` to the backend authority. Verify sign
+`proxy_set_header Host $http_host;`): logout and cookie-authenticated unsafe
+API requests (`POST`/`PUT`/`DELETE`) compare `Origin` with `Host` and return
+403 cross-origin, so the proxy must not rewrite `Host` to the backend authority.
+API-key requests and non-browser clients that omit `Origin` are unaffected.
+Verify sign
 out through the proxy after changing its configuration. The panel refuses to
 load over plain HTTP on a non-loopback
 host and makes no API requests there; localhost HTTP remains available for local

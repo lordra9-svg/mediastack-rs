@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -139,6 +139,10 @@ pub async fn require_auth(
     if let Some(token) = cookie_token(request.headers(), revision) {
         match state.auth.authenticate_session(&token).await {
             Ok(Some(session)) => {
+                if !is_safe_method(request.method()) && !same_origin(request.headers()) {
+                    return ApiError::Forbidden("cross-origin request is not allowed".to_string())
+                        .into_response();
+                }
                 request.extensions_mut().insert(AuthPrincipal::Session {
                     session_id: session.session_id,
                 });
@@ -165,6 +169,10 @@ fn cookie_pair(headers: &HeaderMap, revision: i64) -> Option<(String, String)> {
     let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
 
     session_cookie_value(cookies, &name).map(|value| (name, value.to_string()))
+}
+
+fn is_safe_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
 fn same_origin(headers: &HeaderMap) -> bool {

@@ -21,6 +21,10 @@
   let authStatusGeneration = 0;
   let authStatusLatest = null;
   let activeRequestsPanel = null;
+  let syncRequestId = 0;
+  let syncPending = false;
+  let syncOutcome = null;
+  let syncView = null;
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -441,6 +445,7 @@
 
   function renderView(content) {
     activeRequestsPanel = null;
+    syncView = null;
     content.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     if (state.view === 'dashboard') loadDashboard(content);
     else if (state.view === 'library') loadLibrary(content);
@@ -451,6 +456,49 @@
 
   function sectionHead(title, ...actions) {
     return h('div', { class: 'section-head' }, h('h2', {}, title), h('div', { class: 'row' }, actions));
+  }
+
+  function renderSyncEntries(entries) {
+    if (entries.length === 0) {
+      return h('div', { class: 'empty' }, 'No enabled Prowlarr services.');
+    }
+    return h('div', { class: 'list' }, entries.map((entry) => {
+      if (entry.error) {
+        return h('article', { class: 'card' },
+          h('div', { class: 'card-head' }, h('span', { class: 'card-title' }, entry.serviceName)),
+          renderError(entry.error)
+        );
+      }
+      const result = entry.result || {};
+      const failed = Number(result.failed || 0);
+      return h('article', { class: 'card' },
+        h('div', { class: 'card-head' },
+          h('span', { class: 'card-title' }, entry.serviceName),
+          h('span', { class: 'badge ' + (failed > 0 ? 'warn' : 'good') }, failed > 0 ? 'Partial' : 'Synced')
+        ),
+        h('div', { class: 'meta muted' },
+          'Added ' + Number(result.added || 0)
+          + ' · Updated ' + Number(result.updated || 0)
+          + ' · Removed ' + Number(result.removed || 0)
+          + ' · Skipped ' + Number(result.skipped || 0)
+          + ' · Failed ' + failed)
+      );
+    }));
+  }
+
+  function updateSyncView() {
+    if (!syncView) return;
+    const { button, results } = syncView;
+    button.disabled = syncPending;
+    if (syncPending) {
+      results.replaceChildren(h('p', { class: 'muted' }, 'Syncing Prowlarr application indexers…'));
+    } else if (syncOutcome && syncOutcome.error !== undefined) {
+      results.replaceChildren(renderError(syncOutcome.error));
+    } else if (syncOutcome) {
+      results.replaceChildren(renderSyncEntries(syncOutcome.entries));
+    } else {
+      results.replaceChildren();
+    }
   }
 
   async function loadDashboard(content) {
@@ -481,46 +529,28 @@
       const syncButton = h('button', {
         class: 'ghost small', type: 'button',
         onclick: async () => {
-          syncButton.disabled = true;
-          syncResults.replaceChildren(h('p', { class: 'muted' }, 'Syncing Prowlarr application indexers…'));
+          if (syncPending) return;
+          const requestId = ++syncRequestId;
           const generation = authGeneration;
+          syncPending = true;
+          syncOutcome = null;
+          updateSyncView();
           try {
             const entries = await request('/api/v1/sync', 'POST', {});
-            if (generation !== authGeneration) return;
-            if (entries.length === 0) {
-              syncResults.replaceChildren(h('div', { class: 'empty' }, 'No enabled Prowlarr services.'));
-              return;
-            }
-            syncResults.replaceChildren(h('div', { class: 'list' }, entries.map((entry) => {
-              if (entry.error) {
-                return h('article', { class: 'card' },
-                  h('div', { class: 'card-head' }, h('span', { class: 'card-title' }, entry.serviceName)),
-                  renderError(entry.error)
-                );
-              }
-              const result = entry.result || {};
-              const failed = Number(result.failed || 0);
-              return h('article', { class: 'card' },
-                h('div', { class: 'card-head' },
-                  h('span', { class: 'card-title' }, entry.serviceName),
-                  h('span', { class: 'badge ' + (failed > 0 ? 'warn' : 'good') }, failed > 0 ? 'Partial' : 'Synced')
-                ),
-                h('div', { class: 'meta muted' },
-                  'Added ' + Number(result.added || 0)
-                  + ' · Updated ' + Number(result.updated || 0)
-                  + ' · Removed ' + Number(result.removed || 0)
-                  + ' · Skipped ' + Number(result.skipped || 0)
-                  + ' · Failed ' + failed)
-              );
-            })));
+            if (requestId !== syncRequestId || generation !== authGeneration) return;
+            syncOutcome = { entries };
           } catch (error) {
-            if (generation !== authGeneration) return;
-            syncResults.replaceChildren(renderError(error.message));
+            if (requestId !== syncRequestId || generation !== authGeneration) return;
+            syncOutcome = { error: error.message };
           } finally {
-            syncButton.disabled = false;
+            if (requestId === syncRequestId) {
+              syncPending = false;
+              updateSyncView();
+            }
           }
         },
       }, 'Sync indexers');
+      syncView = { button: syncButton, results: syncResults };
       content.replaceChildren(
         sectionHead('Service health', syncButton, h('button', {
           class: 'ghost small', type: 'button', onclick: () => loadDashboard(content),
@@ -528,6 +558,7 @@
         syncResults,
         body
       );
+      updateSyncView();
     } catch (error) {
       if (generation !== dashboardGeneration) return;
       content.replaceChildren(sectionHead('Service health'), renderError(error.message));
