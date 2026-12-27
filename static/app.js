@@ -26,6 +26,19 @@
   let syncOutcome = null;
   let syncView = null;
 
+  function resetSyncState() {
+    syncRequestId += 1;
+    syncPending = false;
+    syncOutcome = null;
+    syncView = null;
+  }
+
+  function beginAuthTransition() {
+    authGeneration += 1;
+    resetSyncState();
+    return authGeneration;
+  }
+
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(props || {})) {
@@ -73,8 +86,7 @@
     }
     if (!response.ok) {
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && generation === authGeneration) {
-        const nextGeneration = authGeneration + 1;
-        authGeneration = nextGeneration;
+        const nextGeneration = beginAuthTransition();
         let status = null;
         let statusError = null;
         try {
@@ -192,7 +204,7 @@
     const statusRevision = Number(status.authRevision || 0);
     if (!status.authenticated) {
       if (statusRevision === state.authRevision) {
-        authGeneration += 1;
+        beginAuthTransition();
         state.authenticated = false;
         state.setupRequired = Boolean(status.setupRequired);
         renderAuth();
@@ -286,7 +298,7 @@
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
       state.sessionId = normalizeSessionId(status.sessionId);
-      authGeneration += 1;
+      beginAuthTransition();
       if (!state.authenticated) renderAuth();
       else renderShell();
     } catch (error) {
@@ -334,7 +346,7 @@
             authRevision: state.authRevision,
           });
           if (generation !== authGeneration) return;
-          authGeneration += 1;
+          beginAuthTransition();
           authSuccessGeneration += 1;
           state.authenticated = true;
           state.setupRequired = false;
@@ -407,8 +419,7 @@
         }
         if (requestSuccessGeneration !== authSuccessGeneration || requestAttemptGeneration !== authAttemptGeneration) return;
         renderSigningOut();
-        authGeneration += 1;
-        const generation = authGeneration;
+        const generation = beginAuthTransition();
         let status = null;
         let statusError = null;
         try {
