@@ -21,6 +21,23 @@
   let authStatusGeneration = 0;
   let authStatusLatest = null;
   let activeRequestsPanel = null;
+  let syncRequestId = 0;
+  let syncPending = false;
+  let syncOutcome = null;
+  let syncView = null;
+
+  function resetSyncState() {
+    syncRequestId += 1;
+    syncPending = false;
+    syncOutcome = null;
+    syncView = null;
+  }
+
+  function beginAuthTransition() {
+    authGeneration += 1;
+    resetSyncState();
+    return authGeneration;
+  }
 
   function h(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -69,8 +86,7 @@
     }
     if (!response.ok) {
       if (response.status === 401 && !path.startsWith('/api/v1/auth/') && generation === authGeneration) {
-        const nextGeneration = authGeneration + 1;
-        authGeneration = nextGeneration;
+        const nextGeneration = beginAuthTransition();
         let status = null;
         let statusError = null;
         try {
@@ -188,7 +204,7 @@
     const statusRevision = Number(status.authRevision || 0);
     if (!status.authenticated) {
       if (statusRevision === state.authRevision) {
-        authGeneration += 1;
+        beginAuthTransition();
         state.authenticated = false;
         state.setupRequired = Boolean(status.setupRequired);
         renderAuth();
@@ -282,7 +298,7 @@
       state.authenticated = Boolean(status.authenticated);
       state.authRevision = Number(status.authRevision || 0);
       state.sessionId = normalizeSessionId(status.sessionId);
-      authGeneration += 1;
+      beginAuthTransition();
       if (!state.authenticated) renderAuth();
       else renderShell();
     } catch (error) {
@@ -330,7 +346,7 @@
             authRevision: state.authRevision,
           });
           if (generation !== authGeneration) return;
-          authGeneration += 1;
+          beginAuthTransition();
           authSuccessGeneration += 1;
           state.authenticated = true;
           state.setupRequired = false;
@@ -403,8 +419,7 @@
         }
         if (requestSuccessGeneration !== authSuccessGeneration || requestAttemptGeneration !== authAttemptGeneration) return;
         renderSigningOut();
-        authGeneration += 1;
-        const generation = authGeneration;
+        const generation = beginAuthTransition();
         let status = null;
         let statusError = null;
         try {
@@ -441,6 +456,7 @@
 
   function renderView(content) {
     activeRequestsPanel = null;
+    syncView = null;
     content.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     if (state.view === 'dashboard') loadDashboard(content);
     else if (state.view === 'library') loadLibrary(content);
@@ -451,6 +467,49 @@
 
   function sectionHead(title, ...actions) {
     return h('div', { class: 'section-head' }, h('h2', {}, title), h('div', { class: 'row' }, actions));
+  }
+
+  function renderSyncEntries(entries) {
+    if (entries.length === 0) {
+      return h('div', { class: 'empty' }, 'No enabled Prowlarr services.');
+    }
+    return h('div', { class: 'list' }, entries.map((entry) => {
+      if (entry.error) {
+        return h('article', { class: 'card' },
+          h('div', { class: 'card-head' }, h('span', { class: 'card-title' }, entry.serviceName)),
+          renderError(entry.error)
+        );
+      }
+      const result = entry.result || {};
+      const failed = Number(result.failed || 0);
+      return h('article', { class: 'card' },
+        h('div', { class: 'card-head' },
+          h('span', { class: 'card-title' }, entry.serviceName),
+          h('span', { class: 'badge ' + (failed > 0 ? 'warn' : 'good') }, failed > 0 ? 'Partial' : 'Synced')
+        ),
+        h('div', { class: 'meta muted' },
+          'Added ' + Number(result.added || 0)
+          + ' · Updated ' + Number(result.updated || 0)
+          + ' · Removed ' + Number(result.removed || 0)
+          + ' · Skipped ' + Number(result.skipped || 0)
+          + ' · Failed ' + failed)
+      );
+    }));
+  }
+
+  function updateSyncView() {
+    if (!syncView) return;
+    const { button, results } = syncView;
+    button.disabled = syncPending;
+    if (syncPending) {
+      results.replaceChildren(h('p', { class: 'muted' }, 'Syncing Prowlarr application indexers…'));
+    } else if (syncOutcome && syncOutcome.error !== undefined) {
+      results.replaceChildren(renderError(syncOutcome.error));
+    } else if (syncOutcome) {
+      results.replaceChildren(renderSyncEntries(syncOutcome.entries));
+    } else {
+      results.replaceChildren();
+    }
   }
 
   async function loadDashboard(content) {
@@ -477,15 +536,58 @@
               )
             );
           }));
+      const syncResults = h('div');
+      const syncButton = h('button', {
+        class: 'ghost small', type: 'button',
+        onclick: async () => {
+          if (syncPending) return;
+          const requestId = ++syncRequestId;
+          const generation = authGeneration;
+          syncPending = true;
+          syncOutcome = null;
+          updateSyncView();
+          try {
+            const entries = await request('/api/v1/sync', 'POST', {});
+            if (requestId !== syncRequestId || generation !== authGeneration) return;
+            syncOutcome = { entries };
+          } catch (error) {
+            if (requestId !== syncRequestId || generation !== authGeneration) return;
+            syncOutcome = { error: error.message };
+          } finally {
+            if (requestId === syncRequestId) {
+              syncPending = false;
+              updateSyncView();
+            }
+          }
+        },
+      }, 'Sync indexers');
+      syncView = { button: syncButton, results: syncResults };
       content.replaceChildren(
-        sectionHead('Service health', h('button', {
+        sectionHead('Service health', syncButton, h('button', {
           class: 'ghost small', type: 'button', onclick: () => loadDashboard(content),
         }, 'Refresh')),
+        syncResults,
         body
       );
+      updateSyncView();
     } catch (error) {
       if (generation !== dashboardGeneration) return;
-      content.replaceChildren(sectionHead('Service health'), renderError(error.message));
+      const retryButton = h('button', {
+        class: 'ghost small', type: 'button', onclick: () => loadDashboard(content),
+      }, 'Refresh');
+      if (syncView) {
+        content.replaceChildren(
+          sectionHead('Service health', syncView.button, retryButton),
+          renderError(error.message),
+          syncView.results
+        );
+        updateSyncView();
+      } else {
+        content.replaceChildren(
+          sectionHead('Service health', retryButton),
+          renderError(error.message)
+        );
+      }
     }
   }
 

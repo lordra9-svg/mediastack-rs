@@ -113,6 +113,50 @@ pub async fn search_prowlarr(
         .ok_or_else(|| "service returned invalid search response".to_string())
 }
 
+pub async fn sync_prowlarr_applications(
+    client: &Client,
+    base_url: &str,
+    api_key: &str,
+    force_sync: bool,
+) -> Result<Value, String> {
+    let url = endpoint_url(base_url, "/api/v1/applications/sync")?;
+    let mut headers = json_headers(api_key)?;
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = client
+        .post(url)
+        .headers(headers)
+        .json(&serde_json::json!({ "forceSync": force_sync }))
+        .send()
+        .await
+        .map_err(request_error)?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "service returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let value = read_bounded_json(response, 4 * 1024 * 1024).await?;
+    validate_prowlarr_sync_response(value)
+}
+
+fn validate_prowlarr_sync_response(value: Value) -> Result<Value, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "service returned invalid sync response".to_string())?;
+    if !object.get("applications").is_some_and(Value::is_array) {
+        return Err("service returned invalid sync response".to_string());
+    }
+    for counter in ["added", "updated", "removed", "skipped", "failed"] {
+        if !object.get(counter).is_some_and(Value::is_u64) {
+            return Err("service returned invalid sync response".to_string());
+        }
+    }
+    Ok(value)
+}
+
 pub async fn fetch_library(
     client: &Client,
     base_url: &str,
@@ -388,6 +432,50 @@ mod tests {
         assert_eq!(
             search.as_str(),
             "http://localhost:9696/api/v1/search?query=test"
+        );
+    }
+
+    #[test]
+    fn validates_sync_response_shape_and_counters() {
+        let valid = serde_json::json!({
+            "applications": [],
+            "added": 1,
+            "updated": 0,
+            "removed": 0,
+            "skipped": 2,
+            "failed": 0
+        });
+        assert_eq!(
+            validate_prowlarr_sync_response(valid.clone()).unwrap(),
+            valid
+        );
+        assert!(
+            validate_prowlarr_sync_response(serde_json::json!({
+                "applications": [],
+                "added": 1
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_prowlarr_sync_response(serde_json::json!({
+                "added": 1,
+                "updated": 0,
+                "removed": 0,
+                "skipped": 0,
+                "failed": 0
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_prowlarr_sync_response(serde_json::json!({
+                "applications": [],
+                "added": -1,
+                "updated": 0,
+                "removed": 0,
+                "skipped": 0,
+                "failed": 0
+            }))
+            .is_err()
         );
     }
 

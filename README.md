@@ -7,7 +7,7 @@ The project is MIT licensed and clean-room.
 A built-in web control panel is served at `/` (static HTML/CSS/JS with a strict
 self-only Content-Security-Policy). It supports setup/login, service health,
 unified library browsing with item details and monitored-state editing, a
-request/watchlist queue, release search, and service management.
+request/watchlist queue, release search, application indexer sync, and service management.
 
 The public API lives under `/api/v1`:
 
@@ -20,6 +20,7 @@ The public API lives under `/api/v1`:
 - `GET /api/v1/library?kind=...&query=...` aggregates normalized library items from enabled Radarr/Sonarr/Lidarr/Readarr services (per-service errors are reported in the group)
 - `GET /api/v1/library/{serviceId}/{remoteId}` returns normalized details for one remote library item; `PUT /api/v1/library/{serviceId}/{remoteId}` with `{ version, monitored, sessionId? }` requires the managed service's current optimistic `version` (stale values return 409) and returns 202 with `Location` and the updated item. Browser-session callers must send the current `sessionId` from auth status (missing returns 400 and a changed session returns 409); API-key callers are not bound to a browser session. Updates fetch the remote resource, change only `monitored`, revalidate the service under a per-service write gate shared with service edits, send `If-Match` when the service supplied a strong ETag (HTTP 412 maps to 409), PUT the full resource back for native *arr compatibility, and require the response to confirm the requested `monitored` value; remote 404s map to 404, precondition failures to 409, and other remote or unconfirmed failures to 502. The managed service version protects configuration changes, not independent edits made directly on the remote service; services that do not support conditional writes can still be overwritten between the read and write, so reload before editing and verify remote state when concurrent external edits are possible
 - `GET /api/v1/search?query=...&limit=...` aggregates search results from enabled `prowlarr-rs` services
+- `POST /api/v1/sync` with optional `{ "forceSync": true }` triggers application indexer sync on every enabled Prowlarr service and returns `[{ serviceId, serviceName, result?, error? }]` with per-service results or sanitized errors (partial failures do not fail the request)
 - Request/watchlist queue: `GET/POST /api/v1/request`, `GET/PUT/DELETE /api/v1/request/{id}` stores wanted/requested/available media items linked to a managed service and optional remote library id. `GET /api/v1/request` returns `{ historyId, sessionId, requests }`; every mutation must send that database-history `historyId` (`POST`/`PUT` field or `DELETE` query parameter) so a stale panel cannot target rows recreated after restoring a pre-upgrade database snapshot. Browser-session callers also receive their current `sessionId` from the queue response (and auth status) and must send it on every mutation; a missing value returns HTTP 400 and a session that changed after the queue was loaded (for example after another tab signs in or out) returns HTTP 409. API-key callers receive `sessionId: null` and are not bound to a browser session. `PUT` replaces editable fields, preserves status when omitted, and accepts an optional optimistic `version`; `DELETE` also accepts an optional optimistic `version` query parameter
 
 Supported managed service kinds and native status endpoints:
@@ -36,7 +37,7 @@ Native service API keys are masked as `********` in responses. The placeholder
 preserves the stored key on update; changing `baseUrl` requires entering the API
 key again. Outbound requests send `X-Api-Key` (never the key in a URL), disable
 automatic `Referer`, follow only same-origin redirects, enforce timeouts, and
-bound response bodies (1 MiB for status, 8 MiB for search).
+bound response bodies (1 MiB for status and library item details, 4 MiB for application sync, 8 MiB for search and library collections).
 
 ## Web panel transport security
 
@@ -46,8 +47,11 @@ are sent with the request and can be observed in transit. Put MediaStack behind
 an HTTPS reverse proxy, set `MEDIASTACK_RS_SECURE_COOKIES=true`, and access the
 panel over HTTPS. The reverse proxy must preserve the browser-facing `Host`
 header (including any non-default port, for example with nginx
-`proxy_set_header Host $http_host;`): logout compares `Origin` with `Host` and
-returns 403 if the proxy rewrites `Host` to the backend authority. Verify sign
+`proxy_set_header Host $http_host;`): logout and cookie-authenticated unsafe
+API requests (`POST`/`PUT`/`DELETE`) compare `Origin` with `Host` and return
+403 cross-origin, so the proxy must not rewrite `Host` to the backend authority.
+API-key requests and non-browser clients that omit `Origin` are unaffected.
+Verify sign
 out through the proxy after changing its configuration. The panel refuses to
 load over plain HTTP on a non-loopback
 host and makes no API requests there; localhost HTTP remains available for local

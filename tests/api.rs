@@ -4,7 +4,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use http_body_util::BodyExt;
 use mediastack_rs::bootstrap;
 use mediastack_rs::build_app;
@@ -90,6 +90,42 @@ async fn mock_search(
         "size": 123,
         "downloadUrl": "http://example.test/1"
     }]))
+    .into_response()
+}
+
+#[derive(Clone)]
+struct MockSyncState {
+    expected_key: &'static str,
+    calls: std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+}
+
+async fn mock_sync(
+    State(state): State<MockSyncState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if header_key(&headers) != Some(state.expected_key) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    state.calls.lock().await.push(body);
+    Json(json!({
+        "syncedAt": "2026-12-27T00:00:00Z",
+        "applications": [{
+            "applicationId": 1,
+            "name": "Sonarr",
+            "implementation": "Sonarr",
+            "status": "ok",
+            "added": 1,
+            "updated": 0,
+            "removed": 0,
+            "skipped": 0
+        }],
+        "added": 1,
+        "updated": 0,
+        "removed": 0,
+        "skipped": 0,
+        "failed": 0
+    }))
     .into_response()
 }
 
@@ -976,6 +1012,239 @@ async fn search_aggregates_prowlarr_results_and_reports_all_failures() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn sync_triggers_prowlarr_applications_and_reports_per_service_results() {
+    let calls = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let mock_url = start_mock(
+        Router::new()
+            .route("/api/v1/applications/sync", post(mock_sync))
+            .with_state(MockSyncState {
+                expected_key: "secret",
+                calls: calls.clone(),
+            }),
+    )
+    .await;
+    let app = test_app().await;
+
+    let good_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(good_create.status(), StatusCode::CREATED);
+    let good_id = response_json(good_create).await["id"].as_i64().unwrap();
+
+    let bad_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr Bad","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"wrong"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_create.status(), StatusCode::CREATED);
+    let bad_id = response_json(bad_create).await["id"].as_i64().unwrap();
+
+    let disabled_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Prowlarr Disabled","kind":"prowlarr","baseUrl":"{mock_url}","apiKey":"disabled","enable":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_create.status(), StatusCode::CREATED);
+
+    let sonarr_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Sonarr","kind":"sonarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sonarr_create.status(), StatusCode::CREATED);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let sync = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/sync"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"forceSync":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync.status(), StatusCode::OK);
+    let results = response_json(sync).await;
+    let results = results.as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["serviceId"], good_id);
+    assert_eq!(results[0]["serviceName"], "Prowlarr");
+    assert_eq!(results[0]["result"]["added"], 1);
+    assert_eq!(
+        results[0]["result"]["applications"][0]["implementation"],
+        "Sonarr"
+    );
+    assert!(results[0].get("error").is_none());
+    assert_eq!(results[1]["serviceId"], bad_id);
+    assert_eq!(results[1]["serviceName"], "Prowlarr Bad");
+    assert!(results[1].get("result").is_none());
+    let error = results[1]["error"].as_str().unwrap();
+    assert_eq!(error, "service returned HTTP 401");
+    assert!(!error.contains("secret"));
+    assert!(!error.contains("wrong"));
+
+    {
+        let recorded = calls.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["forceSync"], true);
+    }
+
+    let default_sync = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/sync"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(default_sync.status(), StatusCode::OK);
+    let default_results = response_json(default_sync).await;
+    assert_eq!(default_results.as_array().unwrap().len(), 2);
+    let recorded = calls.lock().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1]["forceSync"], false);
+}
+
+#[tokio::test]
+async fn cookie_mutations_reject_cross_origin_requests_but_api_keys_are_exempt() {
+    let app = test_app().await;
+    let setup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::CREATED);
+    let cookie = setup
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let cross_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_sync.status(), StatusCode::FORBIDDEN);
+
+    let same_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_origin_sync.status(), StatusCode::OK);
+
+    let missing_origin_sync = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sync")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_origin_sync.status(), StatusCode::OK);
+
+    let cross_origin_get = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/system/status")
+                .header(header::COOKIE, &cookie)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin_get.status(), StatusCode::OK);
+
+    let api_key_cross_origin = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/sync"))
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_key_cross_origin.status(), StatusCode::OK);
 }
 
 #[tokio::test]
