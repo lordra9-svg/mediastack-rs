@@ -2,7 +2,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use http_body_util::BodyExt;
@@ -155,6 +155,32 @@ struct MockLibraryItemState {
     expected: &'static str,
     item: std::sync::Arc<tokio::sync::Mutex<Value>>,
     last_put: std::sync::Arc<tokio::sync::Mutex<Option<Value>>>,
+    etag: Option<&'static str>,
+    ignore_monitored: bool,
+    get_entered: Option<std::sync::Arc<tokio::sync::Barrier>>,
+    get_release: Option<std::sync::Arc<tokio::sync::Barrier>>,
+}
+
+fn mock_library_item_state(expected: &'static str) -> MockLibraryItemState {
+    MockLibraryItemState {
+        expected,
+        item: std::sync::Arc::new(tokio::sync::Mutex::new(json!({
+            "id": 1,
+            "title": "The Matrix",
+            "year": 1999,
+            "monitored": true,
+            "path": "/movies/The Matrix",
+            "overview": "A hacker learns the truth.",
+            "status": "released",
+            "tmdbId": 603,
+            "minimumAvailability": "released"
+        }))),
+        last_put: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+        etag: None,
+        ignore_monitored: false,
+        get_entered: None,
+        get_release: None,
+    }
 }
 
 async fn mock_movie_item(
@@ -165,11 +191,23 @@ async fn mock_movie_item(
     if header_key(&headers) != Some(state.expected) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
+    if let Some(entered) = state.get_entered.as_ref() {
+        entered.wait().await;
+    }
+    if let Some(release) = state.get_release.as_ref() {
+        release.wait().await;
+    }
     let item = state.item.lock().await;
     if item.get("id").and_then(Value::as_i64) != Some(id) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    Json(item.clone()).into_response()
+    let mut response = Json(item.clone()).into_response();
+    if let Some(etag) = state.etag {
+        response
+            .headers_mut()
+            .insert(header::ETAG, HeaderValue::from_static(etag));
+    }
+    response
 }
 
 async fn mock_movie_item_update(
@@ -180,6 +218,14 @@ async fn mock_movie_item_update(
 ) -> Response {
     if header_key(&headers) != Some(state.expected) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    if let Some(etag) = state.etag {
+        let provided = headers
+            .get(header::IF_MATCH)
+            .and_then(|value| value.to_str().ok());
+        if provided != Some(etag) {
+            return (StatusCode::PRECONDITION_FAILED, "precondition failed").into_response();
+        }
     }
     let mut item = state.item.lock().await;
     if item.get("id").and_then(Value::as_i64) != Some(id) {
@@ -192,7 +238,9 @@ async fn mock_movie_item_update(
         return (StatusCode::BAD_REQUEST, "full resource required").into_response();
     }
     *state.last_put.lock().await = Some(payload);
-    item["monitored"] = Value::Bool(monitored);
+    if !state.ignore_monitored {
+        item["monitored"] = Value::Bool(monitored);
+    }
     (StatusCode::ACCEPTED, Json(item.clone())).into_response()
 }
 
@@ -1064,29 +1112,18 @@ async fn library_aggregates_normalized_items_and_filters_by_kind_and_query() {
 
 #[tokio::test]
 async fn library_item_detail_and_monitored_update_use_service_version() {
-    let item = std::sync::Arc::new(tokio::sync::Mutex::new(json!({
-        "id": 1,
-        "title": "The Matrix",
-        "year": 1999,
-        "monitored": true,
-        "path": "/movies/The Matrix",
-        "overview": "A hacker learns the truth.",
-        "status": "released",
-        "tmdbId": 603,
-        "minimumAvailability": "released"
-    })));
-    let last_put = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+    let state = MockLibraryItemState {
+        etag: Some("\"movie-v1\""),
+        ..mock_library_item_state("secret")
+    };
+    let last_put = state.last_put.clone();
     let mock_url = start_mock(
         Router::new()
             .route(
                 "/api/v3/movie/{id}",
                 get(mock_movie_item).put(mock_movie_item_update),
             )
-            .with_state(MockLibraryItemState {
-                expected: "secret",
-                item,
-                last_put: last_put.clone(),
-            }),
+            .with_state(state),
     )
     .await;
     let app = test_app().await;
@@ -1261,6 +1298,335 @@ async fn library_item_detail_and_monitored_update_use_service_version() {
     assert_eq!(put["title"], "The Matrix");
     assert_eq!(put["tmdbId"], 603);
     assert_eq!(put["minimumAvailability"], "released");
+}
+
+#[tokio::test]
+async fn library_item_update_binds_browser_sessions() {
+    let state = mock_library_item_state("secret");
+    let mock_url = start_mock(
+        Router::new()
+            .route(
+                "/api/v3/movie/{id}",
+                get(mock_movie_item).put(mock_movie_item_update),
+            )
+            .with_state(state),
+    )
+    .await;
+    let app = test_app().await;
+
+    let setup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"admin","password":"correct horse"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::CREATED);
+    let cookie = setup
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let _ = response_json(setup).await;
+
+    let status = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/status")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session_id = response_json(status).await["sessionId"].as_i64().unwrap();
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    let service_id = created["id"].as_i64().unwrap();
+    let service_version = created["version"].as_i64().unwrap();
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/library/{service_id}/1"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{service_version},"monitored":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(missing).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "sessionId"
+            && error["errorMessage"] == "Session id is required; reload the library item"
+    }));
+
+    let wrong = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/library/{service_id}/1"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{service_version},"monitored":false,"sessionId":{}}}"#,
+                    session_id + 1
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::CONFLICT);
+
+    let correct = app
+        .oneshot(
+            Request::put(format!("/api/v1/library/{service_id}/1"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{service_version},"monitored":false,"sessionId":{session_id}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(correct.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(correct).await["monitored"], false);
+}
+
+#[tokio::test]
+async fn library_item_update_rejects_service_change_during_remote_fetch() {
+    let entered = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let release = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let state = MockLibraryItemState {
+        get_entered: Some(entered.clone()),
+        get_release: Some(release.clone()),
+        ..mock_library_item_state("secret")
+    };
+    let last_put = state.last_put.clone();
+    let mock_url = start_mock(
+        Router::new()
+            .route(
+                "/api/v3/movie/{id}",
+                get(mock_movie_item).put(mock_movie_item_update),
+            )
+            .with_state(state),
+    )
+    .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    let service_id = created["id"].as_i64().unwrap();
+    let service_version = created["version"].as_i64().unwrap();
+
+    let update_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::put(format!("/api/v1/library/{service_id}/1")))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"version":{service_version},"monitored":false}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    });
+    entered.wait().await;
+
+    let change = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/service/{service_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"version":1,"enable":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(change.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(change).await["version"], 2);
+
+    release.wait().await;
+    let response = update_task.await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(last_put.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn library_item_update_rejects_unconfirmed_upstream_state() {
+    let state = MockLibraryItemState {
+        etag: Some("\"movie-v1\""),
+        ignore_monitored: true,
+        ..mock_library_item_state("secret")
+    };
+    let last_put = state.last_put.clone();
+    let mock_url = start_mock(
+        Router::new()
+            .route(
+                "/api/v3/movie/{id}",
+                get(mock_movie_item).put(mock_movie_item_update),
+            )
+            .with_state(state),
+    )
+    .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    let service_id = created["id"].as_i64().unwrap();
+    let service_version = created["version"].as_i64().unwrap();
+
+    let response = app
+        .oneshot(
+            authed(Request::put(format!("/api/v1/library/{service_id}/1")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"version":{service_version},"monitored":false}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(response).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not confirm the requested monitored state")
+    );
+    assert!(last_put.lock().await.is_some());
+}
+
+#[tokio::test]
+async fn library_item_responses_hold_admission_until_body_delivery() {
+    let state = mock_library_item_state("secret");
+    let mock_url = start_mock(
+        Router::new()
+            .route(
+                "/api/v3/movie/{id}",
+                get(mock_movie_item).put(mock_movie_item_update),
+            )
+            .with_state(state),
+    )
+    .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/service"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"Radarr","kind":"radarr","baseUrl":"{mock_url}","apiKey":"secret"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let service_id = response_json(create).await["id"].as_i64().unwrap();
+
+    let first = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    let overloaded = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overloaded.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(first);
+    drop(second);
+    let after = app
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/library/{service_id}/1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::OK);
 }
 
 #[tokio::test]

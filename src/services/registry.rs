@@ -64,6 +64,7 @@ pub struct ServiceRegistry {
     library_slots: Arc<tokio::sync::Semaphore>,
     library_requests: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
+    service_write_gate: tokio::sync::Mutex<()>,
 }
 
 impl ServiceRegistry {
@@ -75,6 +76,7 @@ impl ServiceRegistry {
             library_slots: Arc::new(tokio::sync::Semaphore::new(LIBRARY_CONCURRENCY)),
             library_requests: Arc::new(tokio::sync::Semaphore::new(LIBRARY_REQUEST_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
+            service_write_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -154,6 +156,7 @@ impl ServiceRegistry {
             )]));
         }
         let name = fields.name.clone();
+        let _write_gate = self.service_write_gate.lock().await;
         match self
             .repository
             .update(id, fields, existing.version, &now_rfc3339())
@@ -177,13 +180,16 @@ impl ServiceRegistry {
     }
 
     pub async fn delete(&self, id: i64, expected_version: Option<i64>) -> Result<(), ServiceError> {
+        if let Some(expected_version) = expected_version
+            && expected_version <= 0
+        {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "version",
+                "Version must be positive",
+            )]));
+        }
+        let _write_gate = self.service_write_gate.lock().await;
         if let Some(expected_version) = expected_version {
-            if expected_version <= 0 {
-                return Err(ServiceError::Validation(vec![ValidationError::new(
-                    "version",
-                    "Version must be positive",
-                )]));
-            }
             if self
                 .repository
                 .delete_if_version(id, expected_version)
@@ -612,7 +618,7 @@ impl ServiceRegistry {
         &self,
         service_id: i64,
         remote_id: i64,
-    ) -> Result<LibraryDetail, ServiceError> {
+    ) -> Result<(LibraryDetail, tokio::sync::OwnedSemaphorePermit), ServiceError> {
         validate_library_item_ids(service_id, remote_id)?;
         let service = self.get(service_id).await?;
         validate_library_service(&service)?;
@@ -634,8 +640,9 @@ impl ServiceRegistry {
         )
         .await
         .map_err(|error| map_library_item_error(error, "fetch library item"))?;
-        drop(admission);
-        normalize_library_detail(&current, remote_id, &resource).map_err(ServiceError::BadGateway)
+        let detail = normalize_library_detail(&current, remote_id, &resource)
+            .map_err(ServiceError::BadGateway)?;
+        Ok((detail, admission))
     }
 
     pub async fn update_library_item(
@@ -643,7 +650,7 @@ impl ServiceRegistry {
         service_id: i64,
         remote_id: i64,
         input: LibraryItemUpdate,
-    ) -> Result<LibraryDetail, ServiceError> {
+    ) -> Result<(LibraryDetail, tokio::sync::OwnedSemaphorePermit), ServiceError> {
         let mut errors = Vec::new();
         if service_id <= 0 {
             errors.push(
@@ -695,18 +702,38 @@ impl ServiceRegistry {
             })?;
         let _slot = self.acquire_library_slot().await?;
         let current = self.reload_library_service(&service).await?;
-        let resource = client::update_library_item(
+        let (resource, etag) = client::fetch_library_item_for_update(
             &self.client,
             &current.base_url,
             &current.api_key,
             &current.kind,
             remote_id,
-            monitored,
+        )
+        .await
+        .map_err(|error| map_library_item_error(error, "fetch library item"))?;
+        let resource = client::prepare_library_item_update(resource, remote_id, monitored)
+            .map_err(|error| map_library_item_error(error, "prepare library update"))?;
+        let _write_gate = self.service_write_gate.lock().await;
+        let current = self.reload_library_service(&service).await?;
+        let resource = client::put_library_item(
+            &self.client,
+            &current.base_url,
+            &current.api_key,
+            &current.kind,
+            remote_id,
+            &resource,
+            etag.as_deref(),
         )
         .await
         .map_err(|error| map_library_item_error(error, "update library item"))?;
-        drop(admission);
-        normalize_library_detail(&current, remote_id, &resource).map_err(ServiceError::BadGateway)
+        let detail = normalize_library_detail(&current, remote_id, &resource)
+            .map_err(ServiceError::BadGateway)?;
+        if detail.monitored != Some(monitored) {
+            return Err(ServiceError::BadGateway(
+                "service did not confirm the requested monitored state".to_string(),
+            ));
+        }
+        Ok((detail, admission))
     }
 
     async fn acquire_library_slot(
@@ -1052,6 +1079,9 @@ fn map_library_item_error(error: client::LibraryItemError, action: &str) -> Serv
         client::LibraryItemError::NotFound => {
             ServiceError::NotFound("library item was not found on the service".to_string())
         }
+        client::LibraryItemError::Conflict => ServiceError::Conflict(
+            "library item was changed on the service; reload and try again".to_string(),
+        ),
         client::LibraryItemError::Other(message) => {
             ServiceError::BadGateway(format!("could not {action}: {message}"))
         }

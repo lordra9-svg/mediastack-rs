@@ -529,19 +529,31 @@
           message.replaceChildren();
           const generation = authGeneration;
           const revision = state.authRevision;
+          let expectedSession = state.sessionId;
           const token = detailToken;
           try {
             await requireLibraryItemMutations();
             if (token !== detailToken || generation !== authGeneration) return;
-            if (!(await authStillCurrent(generation, revision))) return;
-            if (token !== detailToken || generation !== authGeneration) return;
+            if (expectedSession === null) {
+              if (!(await authStillCurrent(generation, revision))) return;
+              expectedSession = state.sessionId;
+              if (expectedSession === null) {
+                throw new Error('Browser session is not ready; reload the panel before saving.');
+              }
+            } else if (!(await authStillCurrent(generation, revision, expectedSession))) {
+              return;
+            }
+            if (token !== detailToken || generation !== authGeneration
+              || state.sessionId !== expectedSession) return;
             const updated = await request('/api/v1/library/' + item.serviceId + '/' + item.remoteId, 'PUT', {
               version: item.serviceVersion,
               monitored: monitored.checked,
+              sessionId: expectedSession,
             });
-            if (token !== detailToken || generation !== authGeneration) return;
-            renderDetail(updated, h('div', { class: 'success' }, 'Monitored state updated.'));
+            if (generation !== authGeneration) return;
             load();
+            if (token !== detailToken) return;
+            renderDetail(updated, h('div', { class: 'success' }, 'Monitored state updated.'));
           } catch (error) {
             if (token === detailToken && generation === authGeneration) {
               message.replaceChildren(renderError(error.message));
