@@ -22,11 +22,11 @@ pub async fn run(state: AppState, interval: Duration) {
             continue;
         }
         let failed_services = results.iter().filter(|entry| entry.error.is_some()).count();
-        let failed_remote: i64 = results
+        let failed_remote: u64 = results
             .iter()
             .filter_map(|entry| entry.result.as_ref())
             .filter_map(|value| value.get("failed"))
-            .filter_map(serde_json::Value::as_i64)
+            .filter_map(serde_json::Value::as_u64)
             .sum();
         tracing::info!(
             service_count = results.len(),
