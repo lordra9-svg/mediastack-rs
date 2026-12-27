@@ -206,6 +206,7 @@ async fn fetch_library_item_with_etag(
         .headers()
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
+        .and_then(strong_etag)
         .map(str::to_string);
     let resource = read_bounded_json(response, 1024 * 1024)
         .await
@@ -233,6 +234,15 @@ pub async fn fetch_library_item_for_update(
     remote_id: i64,
 ) -> Result<(Value, Option<String>), LibraryItemError> {
     fetch_library_item_with_etag(client, base_url, api_key, kind, remote_id).await
+}
+
+fn strong_etag(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with("W/") {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 pub fn prepare_library_item_update(
@@ -431,6 +441,9 @@ mod tests {
         assert_eq!(prepared["monitored"], false);
         assert!(prepare_library_item_update(serde_json::json!({"id": 8}), 7, false).is_err());
         assert!(prepare_library_item_update(serde_json::json!([]), 7, false).is_err());
+        assert_eq!(strong_etag(" \"v1\" "), Some("\"v1\""));
+        assert_eq!(strong_etag("W/\"v1\""), None);
+        assert_eq!(strong_etag(""), None);
     }
 
     #[test]
