@@ -2,6 +2,8 @@ use std::env;
 
 use anyhow::{Context, Result};
 
+const MIN_SYNC_INTERVAL_SECONDS: u64 = 60;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
@@ -9,6 +11,25 @@ pub struct Config {
     pub database_url: String,
     pub api_key: Option<String>,
     pub secure_cookies: bool,
+    pub sync_interval_seconds: Option<u64>,
+}
+
+fn parse_sync_interval(raw: Option<&str>) -> Result<Option<u64>> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let seconds = raw
+        .parse::<u64>()
+        .context("MEDIASTACK_RS_SYNC_INTERVAL_SECONDS must be a number")?;
+    if seconds == 0 {
+        return Ok(None);
+    }
+    if seconds < MIN_SYNC_INTERVAL_SECONDS {
+        anyhow::bail!(
+            "MEDIASTACK_RS_SYNC_INTERVAL_SECONDS must be at least {MIN_SYNC_INTERVAL_SECONDS} seconds (or 0 to disable)"
+        );
+    }
+    Ok(Some(seconds))
 }
 
 impl Config {
@@ -29,6 +50,11 @@ impl Config {
         let secure_cookies = env::var("MEDIASTACK_RS_SECURE_COOKIES")
             .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let sync_interval_seconds = parse_sync_interval(
+            env::var("MEDIASTACK_RS_SYNC_INTERVAL_SECONDS")
+                .ok()
+                .as_deref(),
+        )?;
 
         Ok(Self {
             host,
@@ -36,6 +62,24 @@ impl Config {
             database_url,
             api_key,
             secure_cookies,
+            sync_interval_seconds,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_interval_defaults_disabled_and_rejects_too_small_or_invalid_values() {
+        assert_eq!(parse_sync_interval(None).unwrap(), None);
+        assert_eq!(parse_sync_interval(Some("  ")).unwrap(), None);
+        assert_eq!(parse_sync_interval(Some("0")).unwrap(), None);
+        assert_eq!(parse_sync_interval(Some("60")).unwrap(), Some(60));
+        assert_eq!(parse_sync_interval(Some(" 900 ")).unwrap(), Some(900));
+        assert!(parse_sync_interval(Some("59")).is_err());
+        assert!(parse_sync_interval(Some("abc")).is_err());
+        assert!(parse_sync_interval(Some("-1")).is_err());
     }
 }
