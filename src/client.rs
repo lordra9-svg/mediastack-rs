@@ -238,7 +238,11 @@ pub async fn fetch_library_item_for_update(
 
 fn strong_etag(value: &str) -> Option<&str> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.starts_with("W/") {
+    if trimmed.len() < 2
+        || trimmed.starts_with("W/")
+        || !trimmed.starts_with('"')
+        || !trimmed.ends_with('"')
+    {
         None
     } else {
         Some(trimmed)
@@ -444,6 +448,9 @@ mod tests {
         assert_eq!(strong_etag(" \"v1\" "), Some("\"v1\""));
         assert_eq!(strong_etag("W/\"v1\""), None);
         assert_eq!(strong_etag(""), None);
+        assert_eq!(strong_etag("*"), None);
+        assert_eq!(strong_etag("v1"), None);
+        assert_eq!(strong_etag("\"v1"), None);
     }
 
     #[test]

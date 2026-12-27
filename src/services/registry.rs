@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -64,7 +65,7 @@ pub struct ServiceRegistry {
     library_slots: Arc<tokio::sync::Semaphore>,
     library_requests: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
-    service_write_gate: tokio::sync::Mutex<()>,
+    service_write_gates: std::sync::Mutex<HashMap<i64, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl ServiceRegistry {
@@ -76,7 +77,7 @@ impl ServiceRegistry {
             library_slots: Arc::new(tokio::sync::Semaphore::new(LIBRARY_CONCURRENCY)),
             library_requests: Arc::new(tokio::sync::Semaphore::new(LIBRARY_REQUEST_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
-            service_write_gate: tokio::sync::Mutex::new(()),
+            service_write_gates: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -156,7 +157,8 @@ impl ServiceRegistry {
             )]));
         }
         let name = fields.name.clone();
-        let _write_gate = self.service_write_gate.lock().await;
+        let write_gate = self.service_write_gate(id);
+        let _write_gate = write_gate.lock().await;
         match self
             .repository
             .update(id, fields, existing.version, &now_rfc3339())
@@ -188,7 +190,8 @@ impl ServiceRegistry {
                 "Version must be positive",
             )]));
         }
-        let _write_gate = self.service_write_gate.lock().await;
+        let write_gate = self.service_write_gate(id);
+        let _write_gate = write_gate.lock().await;
         if let Some(expected_version) = expected_version {
             if self
                 .repository
@@ -713,7 +716,8 @@ impl ServiceRegistry {
         .map_err(|error| map_library_item_error(error, "fetch library item"))?;
         let resource = client::prepare_library_item_update(resource, remote_id, monitored)
             .map_err(|error| map_library_item_error(error, "prepare library update"))?;
-        let _write_gate = self.service_write_gate.lock().await;
+        let write_gate = self.service_write_gate(service_id);
+        let _write_gate = write_gate.lock().await;
         let current = self.reload_library_service(&service).await?;
         let resource = client::put_library_item(
             &self.client,
@@ -734,6 +738,21 @@ impl ServiceRegistry {
             ));
         }
         Ok((detail, admission))
+    }
+
+    fn service_write_gate(&self, service_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self
+            .service_write_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(&service_id).and_then(Weak::upgrade) {
+            gate
+        } else {
+            let gate = Arc::new(tokio::sync::Mutex::new(()));
+            gates.insert(service_id, Arc::downgrade(&gate));
+            gate
+        }
     }
 
     async fn acquire_library_slot(
@@ -1117,6 +1136,7 @@ fn normalize_library_detail(
     let overview = resource
         .get("overview")
         .or_else(|| resource.get("description"))
+        .or_else(|| resource.get("biography"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
     let status = resource
@@ -1335,6 +1355,28 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn library_detail_uses_biography_for_readarr_authors() {
+        let mut service = test_service();
+        service.kind = "readarr".to_string();
+        let detail = normalize_library_detail(
+            &service,
+            7,
+            &serde_json::json!({
+                "id": 7,
+                "authorName": "Frank Herbert",
+                "monitored": true,
+                "biography": "American science-fiction author."
+            }),
+        )
+        .unwrap();
+        assert_eq!(detail.title, "Frank Herbert");
+        assert_eq!(
+            detail.overview.as_deref(),
+            Some("American science-fiction author.")
+        );
     }
 
     #[test]

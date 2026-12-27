@@ -101,7 +101,9 @@
       } else if (typeof data === 'string' && data) {
         message = data;
       }
-      throw new Error(response.status + ': ' + message);
+      const requestError = new Error(response.status + ': ' + message);
+      requestError.status = response.status;
+      throw requestError;
     }
     return data;
   }
@@ -534,17 +536,28 @@
           try {
             await requireLibraryItemMutations();
             if (token !== detailToken || generation !== authGeneration) return;
+            const sessionCurrent = expectedSession === null
+              ? await authStillCurrent(generation, revision)
+              : await authStillCurrent(generation, revision, expectedSession);
+            if (!sessionCurrent) {
+              if (token === detailToken && generation === authGeneration) {
+                message.replaceChildren(renderError('Browser session changed; reload the item details before saving.'));
+              }
+              return;
+            }
             if (expectedSession === null) {
-              if (!(await authStillCurrent(generation, revision))) return;
               expectedSession = state.sessionId;
               if (expectedSession === null) {
                 throw new Error('Browser session is not ready; reload the panel before saving.');
               }
-            } else if (!(await authStillCurrent(generation, revision, expectedSession))) {
-              return;
             }
             if (token !== detailToken || generation !== authGeneration
-              || state.sessionId !== expectedSession) return;
+              || state.sessionId !== expectedSession) {
+              if (token === detailToken && generation === authGeneration) {
+                message.replaceChildren(renderError('Browser session changed; reload the item details before saving.'));
+              }
+              return;
+            }
             const updated = await request('/api/v1/library/' + item.serviceId + '/' + item.remoteId, 'PUT', {
               version: item.serviceVersion,
               monitored: monitored.checked,
@@ -556,7 +569,11 @@
             renderDetail(updated, h('div', { class: 'success' }, 'Monitored state updated.'));
           } catch (error) {
             if (token === detailToken && generation === authGeneration) {
-              message.replaceChildren(renderError(error.message));
+              if (error.status === 409 || error.status === 404) {
+                await openDetail(item.serviceId, item.remoteId, renderError('Item changed; loaded the latest details.'));
+              } else {
+                message.replaceChildren(renderError(error.message));
+              }
             }
           } finally {
             saving = false;
@@ -586,7 +603,7 @@
       ));
     };
 
-    const openDetail = async (serviceId, remoteId) => {
+    const openDetail = async (serviceId, remoteId, feedback = null) => {
       const token = ++detailToken;
       detail.replaceChildren(h('article', { class: 'card detail-panel' },
         h('p', { class: 'muted' }, 'Loading item details…')
@@ -594,7 +611,7 @@
       try {
         const item = await request('/api/v1/library/' + serviceId + '/' + remoteId);
         if (token !== detailToken) return;
-        renderDetail(item);
+        renderDetail(item, feedback);
       } catch (error) {
         if (token !== detailToken) return;
         detail.replaceChildren(h('article', { class: 'card detail-panel' },
