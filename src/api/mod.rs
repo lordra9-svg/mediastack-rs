@@ -4,6 +4,7 @@ pub mod dto;
 pub mod requests;
 pub mod service_resource;
 pub mod services;
+pub mod sync;
 pub mod system;
 pub mod ui;
 
@@ -46,4 +47,5 @@ pub fn protected_router() -> Router<AppState> {
             get(dashboard::library_item).put(dashboard::update_library_item),
         )
         .route("/search", get(dashboard::search))
+        .route("/sync", post(sync::sync_indexers))
 }

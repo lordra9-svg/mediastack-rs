@@ -477,10 +477,55 @@
               )
             );
           }));
+      const syncResults = h('div');
+      const syncButton = h('button', {
+        class: 'ghost small', type: 'button',
+        onclick: async () => {
+          syncButton.disabled = true;
+          syncResults.replaceChildren(h('p', { class: 'muted' }, 'Syncing Prowlarr application indexers…'));
+          const generation = authGeneration;
+          try {
+            const entries = await request('/api/v1/sync', 'POST', {});
+            if (generation !== authGeneration) return;
+            if (entries.length === 0) {
+              syncResults.replaceChildren(h('div', { class: 'empty' }, 'No enabled Prowlarr services.'));
+              return;
+            }
+            syncResults.replaceChildren(h('div', { class: 'list' }, entries.map((entry) => {
+              if (entry.error) {
+                return h('article', { class: 'card' },
+                  h('div', { class: 'card-head' }, h('span', { class: 'card-title' }, entry.serviceName)),
+                  renderError(entry.error)
+                );
+              }
+              const result = entry.result || {};
+              const failed = Number(result.failed || 0);
+              return h('article', { class: 'card' },
+                h('div', { class: 'card-head' },
+                  h('span', { class: 'card-title' }, entry.serviceName),
+                  h('span', { class: 'badge ' + (failed > 0 ? 'warn' : 'good') }, failed > 0 ? 'Partial' : 'Synced')
+                ),
+                h('div', { class: 'meta muted' },
+                  'Added ' + Number(result.added || 0)
+                  + ' · Updated ' + Number(result.updated || 0)
+                  + ' · Removed ' + Number(result.removed || 0)
+                  + ' · Skipped ' + Number(result.skipped || 0)
+                  + ' · Failed ' + failed)
+              );
+            })));
+          } catch (error) {
+            if (generation !== authGeneration) return;
+            syncResults.replaceChildren(renderError(error.message));
+          } finally {
+            syncButton.disabled = false;
+          }
+        },
+      }, 'Sync indexers');
       content.replaceChildren(
-        sectionHead('Service health', h('button', {
+        sectionHead('Service health', syncButton, h('button', {
           class: 'ghost small', type: 'button', onclick: () => loadDashboard(content),
         }, 'Refresh')),
+        syncResults,
         body
       );
     } catch (error) {

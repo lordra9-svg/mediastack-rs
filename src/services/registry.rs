@@ -8,8 +8,8 @@ use servarr_secret::is_masked_secret;
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::client::{self, build_http_client};
 use crate::models::{
-    LibraryDetail, LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ServiceStatus,
-    UnifiedSearchResult,
+    LibraryDetail, LibraryGroup, LibraryItem, LibraryResponse, ManagedService, ProwlarrSyncResult,
+    ServiceStatus, UnifiedSearchResult,
 };
 use crate::repositories::{RepositoryError, ServiceFields, ServiceRepository};
 
@@ -909,6 +909,115 @@ impl ServiceRegistry {
         }
 
         Ok(results)
+    }
+
+    pub async fn sync_prowlarr_applications(
+        &self,
+        force_sync: bool,
+    ) -> Result<Vec<ProwlarrSyncResult>, ServiceError> {
+        let matching: Vec<ManagedService> = self
+            .repository
+            .list()
+            .await?
+            .into_iter()
+            .filter(|service| service.enable && service.kind == "prowlarr")
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut metadata = Vec::with_capacity(matching.len());
+        let mut tasks = tokio::task::JoinSet::new();
+        for (position, service) in matching.into_iter().enumerate() {
+            metadata.push((service.id, service.name.clone()));
+            let slots = self.slots.clone();
+            let repository = self.repository.clone();
+            let client = self.client.clone();
+            tasks.spawn(async move {
+                let result = async {
+                    let _permit = match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return Err("service limiter was closed".to_string()),
+                        Err(_) => return Err("timed out waiting for a service slot".to_string()),
+                    };
+                    match repository.get(service.id).await {
+                        Ok(Some(current))
+                            if current.enable
+                                && current.kind == "prowlarr"
+                                && current.version == service.version => {}
+                        Ok(_) => {
+                            return Err("service changed before the request was sent".to_string());
+                        }
+                        Err(_) => return Err("could not reload service settings".to_string()),
+                    }
+                    client::sync_prowlarr_applications(
+                        &client,
+                        &service.base_url,
+                        &service.api_key,
+                        force_sync,
+                    )
+                    .await
+                }
+                .await;
+                let entry = match result {
+                    Ok(result) => ProwlarrSyncResult {
+                        service_id: service.id,
+                        service_name: service.name,
+                        result: Some(result),
+                        error: None,
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            service = %service.name,
+                            %error,
+                            "prowlarr application sync failed"
+                        );
+                        ProwlarrSyncResult {
+                            service_id: service.id,
+                            service_name: service.name,
+                            result: None,
+                            error: Some(error),
+                        }
+                    }
+                };
+                (position, entry)
+            });
+        }
+
+        let mut collected = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(entry) => collected.push(entry),
+                Err(error) => {
+                    tracing::warn!(%error, "a prowlarr sync task failed");
+                }
+            }
+        }
+        if collected.len() < metadata.len() {
+            let mut seen = vec![false; metadata.len()];
+            for (position, _) in &collected {
+                if let Some(flag) = seen.get_mut(*position) {
+                    *flag = true;
+                }
+            }
+            for (position, (service_id, service_name)) in metadata.into_iter().enumerate() {
+                if !seen[position] {
+                    collected.push((
+                        position,
+                        ProwlarrSyncResult {
+                            service_id,
+                            service_name,
+                            result: None,
+                            error: Some("service sync task failed".to_string()),
+                        },
+                    ));
+                }
+            }
+        }
+        collected.sort_by_key(|(position, _)| *position);
+
+        Ok(collected.into_iter().map(|(_, entry)| entry).collect())
     }
 }
 
