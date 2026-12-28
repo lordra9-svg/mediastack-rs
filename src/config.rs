@@ -1,4 +1,5 @@
 use std::env;
+use std::env::VarError;
 
 use anyhow::{Context, Result};
 
@@ -32,6 +33,16 @@ fn parse_sync_interval(raw: Option<&str>) -> Result<Option<u64>> {
     Ok(Some(seconds))
 }
 
+fn sync_interval_from_env() -> Result<Option<u64>> {
+    match env::var("MEDIASTACK_RS_SYNC_INTERVAL_SECONDS") {
+        Ok(value) => parse_sync_interval(Some(&value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => {
+            anyhow::bail!("MEDIASTACK_RS_SYNC_INTERVAL_SECONDS must be valid Unicode")
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let host = env::var("MEDIASTACK_RS_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
@@ -50,11 +61,7 @@ impl Config {
         let secure_cookies = env::var("MEDIASTACK_RS_SECURE_COOKIES")
             .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        let sync_interval_seconds = parse_sync_interval(
-            env::var("MEDIASTACK_RS_SYNC_INTERVAL_SECONDS")
-                .ok()
-                .as_deref(),
-        )?;
+        let sync_interval_seconds = sync_interval_from_env()?;
 
         Ok(Self {
             host,
