@@ -80,6 +80,13 @@ Environment:
 | `MEDIASTACK_RS_DATABASE_URL` | `sqlite://data/mediastack-rs.db?mode=rwc` |
 | `MEDIASTACK_RS_API_KEY` | generated on first use and stored in the database |
 | `MEDIASTACK_RS_SECURE_COOKIES` | `false` (set `true` behind HTTPS) |
+| `MEDIASTACK_RS_SYNC_INTERVAL_SECONDS` | unset (disabled; when set, must be `0` or at least `60`) |
+
+When `MEDIASTACK_RS_SYNC_INTERVAL_SECONDS` is set to a value of at least 60,
+the hub runs a non-forced Prowlarr application sync across enabled Prowlarr
+services at that interval, starting one full interval after startup. Each run
+logs a summary and any per-service errors; sync failures do not stop future
+runs. Changes to the interval require a restart.
 
 ## API examples
 
